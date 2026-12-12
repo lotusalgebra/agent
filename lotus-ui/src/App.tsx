@@ -6658,7 +6658,11 @@ interface PublishPost {
   yt_title: string | null; yt_description: string | null; yt_tags: string[]; ig_caption: string | null;
   yt_privacy: string | null; publish_at: string | null; status: string; post_id: string | null;
   result: unknown; notes: string | null; error: string | null; created: string; approved_at: string | null;
+  published_at: string | null; yt_video_id: string | null; ig_media_id: string | null; stats: PublishStat[];
 }
+interface PublishStat { checkpoint_h: number; taken_at: string; summary: string | null; error: string | null;
+  youtube: unknown; instagram: unknown; }
+interface PublishSettings { stats_enabled: boolean; monthly_credit_cap: number; stats_after_hours: number[] }
 type PublishEdit = Partial<Pick<PublishPost, 'yt_title' | 'yt_description' | 'ig_caption' | 'yt_privacy' | 'publish_at'>> & { tags?: string };
 
 function PublishView() {
@@ -6672,6 +6676,9 @@ function PublishView() {
   const [video, setVideo] = useState('');
   const [err, setErr] = useState('');
   const [jobs, setJobs] = useState<Record<string, { state: string; error?: string }>>({});
+  const [pset, setPset] = useState<PublishSettings | null>(null);
+  const [usedMonth, setUsedMonth] = useState(0);
+  const [capDraft, setCapDraft] = useState('');
 
   const load = useCallback(async () => {
     try {
@@ -6681,7 +6688,8 @@ function PublishView() {
       ]);
       if (r.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
       setPosts((await r.json()).posts || []);
-      setJobs((await s.json()).jobs || {});
+      const sj = await s.json();
+      setJobs(sj.jobs || {}); setPset(sj.settings || null); setUsedMonth(sj.credits_used_month || 0);
     } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [filter, token]);
@@ -6697,6 +6705,17 @@ function PublishView() {
     const j = await r.json();
     if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
     return j;
+  };
+
+  const saveSettings = async (changes: Partial<PublishSettings>) => {
+    setErr('');
+    try { await post('/api/publish/settings', changes); setCapDraft(''); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    load();
+  };
+  const statsNow = async (p: PublishPost) => {
+    setErr('');
+    try { await post(`/api/publish/posts/${p.id}/stats`, { checkpoint_h: 0 }); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    load();
   };
 
   const prepare = async () => {
@@ -6763,6 +6782,21 @@ function PublishView() {
             className="px-3 py-2 rounded-lg text-[12px] font-semibold whitespace-nowrap disabled:opacity-40"
             style={{ background: '#22c55e', color: '#06210f' }}>Prepare post</button>
         </div>
+        {pset && (
+          <div className="rounded-xl p-3 mb-5 flex flex-wrap gap-4 items-center text-[12px] text-slate-300" style={panel}>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={pset.stats_enabled} onChange={e => saveSettings({ stats_enabled: e.target.checked })} />
+              Stats after {pset.stats_after_hours.map(h => h >= 48 ? `${h / 24} d` : `${h} h`).join(' + ')} <span className="text-slate-500">(10 credits per check)</span>
+            </label>
+            <span>vidIQ credits this month: <b style={{ color: usedMonth >= pset.monthly_credit_cap ? '#fca5a5' : '#86efac' }}>{usedMonth}</b> / {pset.monthly_credit_cap}</span>
+            <span className="flex items-center gap-1">cap
+              <input value={capDraft} onChange={e => setCapDraft(e.target.value.replace(/[^0-9]/g, ''))} placeholder={String(pset.monthly_credit_cap)}
+                className="w-16 rounded px-2 py-0.5 text-[12px]" style={inputStyle} />
+              {capDraft && <button onClick={() => saveSettings({ monthly_credit_cap: Number(capDraft) })} className="px-2 py-0.5 rounded" style={{ background: '#1e293b' }}>set</button>}
+            </span>
+            <span className="text-slate-500">Posting is free; stats 5 + 5, comment fetch 5, each reply 1.</span>
+          </div>
+        )}
         {preparing.length > 0 && <div className="text-[12px] text-slate-400 mb-3">Writing title &amp; caption for {preparing.map(([k]) => k.slice(8)).join(', ')}…</div>}
         {Object.entries(jobs).filter(([k, j]) => k.startsWith('prepare:') && j.state === 'error').map(([k, j]) => (
           <div key={k} className="text-[12px] mb-2" style={{ color: '#fca5a5' }}>{k.slice(8)}: {j.error}</div>))}
@@ -6835,6 +6869,24 @@ function PublishView() {
                   {['publishing', 'scheduled', 'published', 'failed'].includes(p.status) && p.post_id && (
                     <button disabled={busy[p.id]} onClick={() => act(p, 'refresh')} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#cbd5e1' }}>Check status</button>
                   )}
+                  {p.status === 'published' && (
+                    <div className="rounded-lg p-3 space-y-2" style={{ background: '#0b1020', border: '1px solid rgba(255,255,255,0.06)' }}>
+                      <div className="flex items-center gap-2 text-[12px] text-slate-300">
+                        <b>Performance</b>
+                        {p.yt_video_id && <a className="underline text-slate-400" href={`https://youtube.com/shorts/${p.yt_video_id}`} target="_blank" rel="noreferrer">YouTube</a>}
+                        {p.published_at && <span className="text-slate-500">live since {p.published_at.slice(0, 16).replace('T', ' ')} UTC</span>}
+                        <button disabled={jobs[`stats:${p.id}`]?.state === 'running'} onClick={() => statsNow(p)} className="ml-auto px-2 py-1 rounded text-[11px] disabled:opacity-40" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+                          {jobs[`stats:${p.id}`]?.state === 'running' ? 'Checking…' : 'Check now (10 credits)'}</button>
+                      </div>
+                      {(p.stats || []).length === 0 && <div className="text-[11px] text-slate-500">No checks yet{pset?.stats_enabled ? ' — first one at 24 h.' : ' — stats are off (tick the box above).'}</div>}
+                      {(p.stats || []).map(st => (
+                        <div key={st.checkpoint_h} className="text-[12px]">
+                          <div className="text-slate-400">{st.checkpoint_h === 0 ? 'manual check' : st.checkpoint_h >= 48 ? `${st.checkpoint_h / 24} days` : `${st.checkpoint_h} hours`} · {st.taken_at.slice(0, 16).replace('T', ' ')}</div>
+                          {st.summary && <div className="whitespace-pre-wrap text-slate-200">{st.summary}</div>}
+                          {st.error && <div style={{ color: '#fca5a5' }}>{st.error}</div>}
+                        </div>))}
+                    </div>
+                  )}
                   {p.result != null && !editable && (
                     <details className="text-[11px] text-slate-500"><summary>vidIQ response</summary>
                       <pre className="whitespace-pre-wrap break-all">{JSON.stringify(p.result, null, 1)}</pre></details>
@@ -6860,7 +6912,7 @@ interface SocialDraft {
   draft: string | null; status: string; reply_id: string | null; error: string | null;
 }
 interface SocialStatus {
-  mcp: Record<string, { ready: boolean; missing: string[] }>;
+  mcp: Record<string, { ready: boolean; missing: string[]; via?: string }>;
   llm: string;
   jobs: Record<string, { kind: string; state: string; error?: string;
     result?: { new_comments?: number; drafted?: number; skipped?: number; platform: string; path: string; report?: string } }>;
@@ -6950,7 +7002,7 @@ function SocialView() {
                 <div className="flex items-center gap-2 mb-2">
                   <span className="w-2 h-2 rounded-full" style={{ background: st?.ready ? '#10b981' : '#64748b' }} />
                   <span className="text-[14px] font-semibold text-white">{p === 'youtube' ? 'YouTube' : 'Instagram'}</span>
-                  <span className="text-[11px] text-slate-500">{st?.ready ? 'connected' : 'not set up'}</span>
+                  <span className="text-[11px] text-slate-500">{st?.via === 'vidiq' ? 'via vidIQ · fetch 5 · reply 1 · audit 10 credits' : st?.ready ? 'connected' : 'not set up'}</span>
                 </div>
                 {st && !st.ready && (
                   <ul className="text-[11px] text-slate-500 mb-2 list-disc pl-4">
@@ -6966,7 +7018,7 @@ function SocialView() {
                   <button disabled={!st?.ready || running('audit')} onClick={() => start('audit', p)}
                     className="px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
                     style={{ background: '#1e293b', color: '#cbd5e1' }}>
-                    {running('audit') ? 'Auditing…' : 'Run audit'}
+                    {running('audit') ? 'Auditing…' : st?.via === 'vidiq' ? 'Run audit (10 credits)' : 'Run audit'}
                   </button>
                 </div>
                 {(['fetch', 'audit'] as const).map(k => job(k)?.state === 'error' && (

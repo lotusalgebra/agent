@@ -1447,6 +1447,13 @@ class DashboardServer:
         # `self.server.lotus` — used by /api/queue to call the live
         # snapshot callback the agent registered on us.
         server.lotus = self  # type: ignore[attr-defined]
+        # Publish follow-ups: refresh in-flight posts (free) and take due stats
+        # checkpoints (paid, opt-in, capped) every 15 min. Only once the port is ours.
+        try:
+            import lotus_publish as _publish
+            _publish.start_scheduler()
+        except Exception as e:
+            print(f"[publish] scheduler not started: {e}", flush=True)
         server.serve_forever()
 
     # ── Broadcast ────────────────────────────────────────────────────────
