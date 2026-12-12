@@ -604,6 +604,14 @@ def handle_http(handler, method: str) -> bool:
             return _reply(handler, 200, {"mcp": mcp,
                                          "llm": lotus_llm.backend(),
                                          "jobs": _JOBS})
+        if method == "GET" and path == "/api/social/audit/latest":
+            q = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
+            plat = _platform(q.get("platform", "youtube"))
+            files = sorted(REPORTS_DIR.glob(f"*_social_audit_{plat}.md"))
+            if not files:
+                return _reply(handler, 404, {"error": f"no {plat} audit yet"})
+            return _reply(handler, 200, {"platform": plat, "path": str(files[-1]),
+                                         "report": files[-1].read_text()})
         if method == "GET" and path == "/api/social/drafts":
             q = dict(p.split("=", 1) for p in query.split("&") if "=" in p)
             st = q.get("status", "pending")

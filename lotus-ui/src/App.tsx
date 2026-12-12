@@ -6952,6 +6952,14 @@ function SocialView() {
     return () => { clearTimeout(first); clearInterval(t); };
   }, [load]);
 
+  useEffect(() => {        // show the newest saved audit report on open
+    fetch('/api/social/audit/latest?platform=youtube', { headers: auth })
+      .then(r => r.ok ? r.json() : null)
+      .then(j => { if (j?.report) setReport(prev => prev ?? { platform: j.platform, path: j.path, report: j.report }); })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
   const start = async (kind: 'fetch' | 'audit', platform: string) => {
     setErr('');
     const r = await fetch(`/api/social/${kind}`, {
@@ -7036,6 +7044,18 @@ function SocialView() {
 
         {err && <div className="rounded-lg px-3 py-2 mb-4 text-[12px]" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{err}</div>}
 
+        {report && (
+          <div className="rounded-xl p-4 mb-5" style={panel}>
+            <div className="flex items-center gap-2 mb-2">
+              <FileText size={15} color="#a78bfa" />
+              <span className="text-[14px] font-semibold text-white capitalize">{report.platform} audit</span>
+              <span className="text-[11px] text-slate-500 ml-2 truncate">{report.path}</span>
+              <button onClick={() => setReport(null)} className="ml-auto text-slate-500"><X size={14} /></button>
+            </div>
+            <pre className="text-[12.5px] text-slate-300 whitespace-pre-wrap font-sans">{report.report}</pre>
+          </div>
+        )}
+
         <div className="flex items-center gap-2 mb-3">
           {['pending', 'posted', 'skipped', 'rejected', 'failed', 'all'].map(f => (
             <button key={f} onClick={() => setFilter(f)}
@@ -7098,17 +7118,6 @@ function SocialView() {
           })}
         </div>
 
-        {report && (
-          <div className="rounded-xl p-4 mt-6" style={panel}>
-            <div className="flex items-center gap-2 mb-2">
-              <FileText size={15} color="#a78bfa" />
-              <span className="text-[14px] font-semibold text-white capitalize">{report.platform} audit</span>
-              <span className="text-[11px] text-slate-500 ml-2 truncate">{report.path}</span>
-              <button onClick={() => setReport(null)} className="ml-auto text-slate-500"><X size={14} /></button>
-            </div>
-            <pre className="text-[12.5px] text-slate-300 whitespace-pre-wrap font-sans">{report.report}</pre>
-          </div>
-        )}
       </div>
     </div>
   );
