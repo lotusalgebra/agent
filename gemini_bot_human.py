@@ -50,6 +50,13 @@ from typing import Optional
 
 import pyperclip
 
+# Module-level import: _navigate_fresh_chat calls lotus_config.google_authuser().
+# Commit a9152c4 (Ultra-account pinning, 2026-08-13) added that call without
+# this import, so EVERY human-engine run died on its first step with a
+# NameError that the caller's bare `except Exception` reported as the
+# misleading "navigate failed (no Gemini tab?)".
+import lotus_config
+
 import browser  # local module — focus_chrome_tab / screenshot / ocr_data / etc.
 
 try:
@@ -375,7 +382,8 @@ def _navigate_fresh_chat() -> bool:
         return True
     try:
         return asyncio.run(_nav())
-    except Exception:
+    except Exception as e:
+        print(f"[human-bot] navigate error: {type(e).__name__}: {e}")
         return False
 
 
@@ -406,9 +414,72 @@ _JS_FIND_IMAGE_CHIP = """
 """
 
 
-def _click_image_tool_chip(timeout: float = 8.0) -> bool:
-    """Find the "Create image" suggestion chip via CDP and click it via
-    pyautogui. Returns True on click, False if the chip wasn't found."""
+# Gemini moved image generation OUT of the home-screen suggestion chip and
+# into the "Upload and tools" (+) menu. gemini_bot._select_create_image_tool
+# already drives that menu successfully; these mirror it for the human path,
+# returning SCREEN coordinates so the click is a real cursor click.
+_JS_FIND_TOOLS_BUTTON = r"""
+(() => {
+  const b = Array.from(document.querySelectorAll('button, [role="button"]'))
+    .find(e => {
+      const a = (e.getAttribute('aria-label') || '').toLowerCase().trim();
+      if (!a.startsWith('upload and tools')) return false;
+      const r = e.getBoundingClientRect();
+      return r.width > 0 && r.height > 0;
+    });
+  if (!b) return JSON.stringify({found: false});
+  const r = b.getBoundingClientRect();
+  const off = window.outerHeight - window.innerHeight;
+  return JSON.stringify({
+    found: true,
+    screen_x: Math.round(window.screenX + r.left + r.width/2),
+    screen_y: Math.round(window.screenY + off + r.top + r.height/2),
+  });
+})()
+"""
+
+_JS_FIND_IMAGE_MENU_ITEM = r"""
+(() => {
+  const items = Array.from(document.querySelectorAll(
+      '[role="menuitem"], [role="menuitemcheckbox"], [role="option"], button'))
+    .filter(e => { const r = e.getBoundingClientRect();
+                   return r.width > 0 && r.height > 0; });
+  const norm = s => (s || '').toLowerCase().replace(/[^\w\s]/g, ' ')
+                      .replace(/\s+/g, ' ').trim();
+  const hit = items.find(e => {
+    const t = norm(e.textContent);
+    const a = norm(e.getAttribute('aria-label'));
+    const both = t + ' ' + a;
+    if (both.includes('video') || both.includes('music')) return false;
+    return t === 'images' || t === 'create image' ||
+           a.startsWith('select images') || a.startsWith('deselect images') ||
+           (both.includes('create') && both.includes('image'));
+  });
+  if (!hit) return JSON.stringify({found: false,
+      seen: items.slice(0, 15).map(e => (e.textContent || '').trim().slice(0, 30))});
+  const checked = hit.getAttribute('aria-checked') === 'true' ||
+                  (hit.getAttribute('aria-label') || '')
+                    .toLowerCase().startsWith('deselect');
+  const r = hit.getBoundingClientRect();
+  const off = window.outerHeight - window.innerHeight;
+  return JSON.stringify({
+    found: true, checked: checked,
+    label: (hit.getAttribute('aria-label') || hit.textContent || '').trim().slice(0, 40),
+    screen_x: Math.round(window.screenX + r.left + r.width/2),
+    screen_y: Math.round(window.screenY + off + r.top + r.height/2),
+  });
+})()
+"""
+
+
+def _click_image_tool_chip(timeout: float = 12.0) -> bool:
+    """Activate Gemini's image tool via real cursor clicks.
+
+    Tries the legacy home-screen "Create image" suggestion chip first, then
+    falls back to the current UI: open "Upload and tools" (+) and click the
+    Images item. Skips the click when that item is already selected, since it
+    is a toggle and clicking again would turn image mode back OFF.
+    """
     deadline = time.time() + timeout
     while time.time() < deadline:
         info = _cdp_evaluate(_JS_FIND_IMAGE_CHIP)
@@ -417,6 +488,26 @@ def _click_image_tool_chip(timeout: float = 8.0) -> bool:
             _human_pause(0.3, 0.5)
             browser.click(info["screen_x"], info["screen_y"])
             return True
+
+        tools = _cdp_evaluate(_JS_FIND_TOOLS_BUTTON)
+        if tools.get("found"):
+            browser.focus_chrome_tab(GEMINI_URL_FRAGMENT)
+            _human_pause(0.3, 0.5)
+            browser.click(tools["screen_x"], tools["screen_y"])
+            _human_pause(0.7, 1.1)          # let the menu render
+            item = _cdp_evaluate(_JS_FIND_IMAGE_MENU_ITEM)
+            if item.get("found"):
+                if item.get("checked"):
+                    print(f"[human-bot] image tool already on "
+                          f"({item.get('label')!r}) — closing menu")
+                    browser.press("escape")
+                    return True
+                print(f"[human-bot] clicking tools-menu item {item.get('label')!r}")
+                _human_pause(0.2, 0.4)
+                browser.click(item["screen_x"], item["screen_y"])
+                return True
+            print(f"[human-bot] Images item not in tools menu. Seen: {item.get('seen')}")
+            browser.press("escape")
         time.sleep(0.5)
     return False
 

@@ -22,6 +22,8 @@ import asyncio
 import os
 import re
 import shutil
+import subprocess
+import sys
 import time
 import threading
 from pathlib import Path
@@ -143,6 +145,51 @@ async def _connect_cdp_with_retry(pw, cdp_url: str, *, verbose: bool = True):
     raise last_err
 
 
+async def _grant_download_behavior(browser, verbose: bool = True) -> bool:
+    """Re-arm Chrome's download behavior after a CDP attach.
+
+    `connect_over_cdp` issues `Browser.setDownloadBehavior` to route downloads
+    into Playwright's own artifacts dir and surface them as download events.
+    Real Chrome returns a protocol error there, and `lotus_preflight` patches
+    the call to swallow it — without that patch the attach fails outright.
+
+    The swallowed failure leaves download interception HALF-ARMED: Chrome
+    believes a CDP client owns downloads, but no subscriber exists. The file
+    is then silently dropped — no download event reaches Playwright AND
+    nothing is written to disk. That is the "no active CDP download
+    subscriber" trap documented in CLAUDE.md, and it is why every strategy in
+    `_download_image` fell through to scraping the 1024px on-screen preview.
+
+    Re-issuing the command ourselves on a browser-level session restores plain
+    "just write it to this folder" behavior, which `_recover_from_staging`
+    already knows how to pick up.
+
+    Verified live 2026-08-18 on Playwright 1.62 + Chrome 151: clicking
+    "Download full-sized image" produced NO file anywhere; after this call the
+    identical click produced the full-res 1856x2304 asset in staging.
+    """
+    try:
+        _STAGING_DIR.mkdir(parents=True, exist_ok=True)
+    except Exception:
+        pass
+    # Browser-level session first — setDownloadBehavior is a browser domain
+    # command, and a browser-scoped grant covers every tab the burst opens
+    # (Gemini starts a fresh conversation per slide).
+    try:
+        session = await browser.new_browser_cdp_session()
+        await session.send("Browser.setDownloadBehavior", {
+            "behavior": "allow",
+            "downloadPath": str(_STAGING_DIR),
+        })
+        if verbose:
+            print(f"[bot] download behavior granted → {_STAGING_DIR}")
+        return True
+    except Exception as e:
+        if verbose:
+            print(f"[bot] browser-level download grant failed: {e}")
+    return False
+
+
 async def _ensure_browser(headless: bool = False, verbose: bool = True):
     global _pw, _context, _page
     if _page is not None:
@@ -170,6 +217,9 @@ async def _ensure_browser(headless: bool = False, verbose: bool = True):
         if verbose:
             print(f"[bot] connecting to Chrome via CDP at {cdp_url}")
         _browser = await _connect_cdp_with_retry(_pw, cdp_url, verbose=verbose)
+        # MUST run before the first download click — see the docstring. Without
+        # it Chrome drops every downloaded file on the floor, silently.
+        await _grant_download_behavior(_browser, verbose=verbose)
         if _browser.contexts:
             _context = _browser.contexts[0]
         else:
@@ -275,7 +325,34 @@ async def _find_input(page):
     return None
 
 
+# Explicit pixel sizes in a prompt ("aspect": "4:5 — 1080x1350") make Gemini
+# render AT that size: 1080x1350 instead of its native 2K 1817x2272. Verified
+# 2026-12-12 on the same slide prompt, same chat setup: with the size ->
+# 1080x1350 (rejected by the full-res gate, every Post1 frame failed); with
+# only "4:5" -> 1817x2272. The aspect ratio alone carries the intent, so drop
+# WxH tokens (both numbers 3-5 digits, so "4x4 grid" / "x2" are untouched)
+# together with a dash/comma joining them to the ratio. Set
+# LOTUS_KEEP_PIXEL_DIMS=1 to send prompts verbatim.
+_PIXEL_DIMS_RE = re.compile(
+    r"\s*[—–,-]?\s*\b\d{3,5}\s*[x×X]\s*\d{3,5}\b(?:\s*(?:px|pixels)\b)?")
+
+
+def _strip_pixel_dims(prompt: str, verbose: bool = True) -> str:
+    if os.environ.get("LOTUS_KEEP_PIXEL_DIMS") == "1":
+        return prompt
+    out = _PIXEL_DIMS_RE.sub("", prompt)
+    out = re.sub(r"\(\s*\)", "", out)          # "(1080x1350)" -> ""
+    if out != prompt and verbose:
+        found = sorted(set(m.group(0).strip(" —–,-")
+                           for m in _PIXEL_DIMS_RE.finditer(prompt)))
+        print(f"[bot] stripped pixel size(s) {found} from prompt — Gemini "
+              f"renders at the named size instead of full-res")
+    return out
+
+
 async def _send_prompt(page, prompt: str, verbose: bool = True) -> bool:
+    prompt = _strip_pixel_dims(prompt, verbose)
+
     async def _try() -> bool:
         inp = await _find_input(page)
         if not inp: return False
@@ -286,10 +363,32 @@ async def _send_prompt(page, prompt: str, verbose: bool = True) -> bool:
             await page.wait_for_timeout(80)
             await page.keyboard.press("Delete")
             await page.wait_for_timeout(120)
+            # PASTE, don't fill(). `fill()` writes text straight into the
+            # element and produces no paste/beforeinput/keydown events at all,
+            # which is the ONE remaining difference between a hand-run prompt
+            # (~30s to an image) and this bot's (~150s) on the identical
+            # prompt, browser, account and model. A real Cmd+V from the system
+            # clipboard reproduces what a person does. Falls back to fill() if
+            # the paste doesn't land.
+            pasted = False
             try:
-                await inp.fill(prompt, timeout=8000)
-            except Exception:
-                await page.keyboard.insert_text(prompt)
+                import pyperclip
+                pyperclip.copy(prompt)
+                await page.keyboard.press("Meta+V")
+                await page.wait_for_timeout(600)
+                got = (await inp.inner_text() or "").strip()
+                pasted = len(got) >= max(20, int(len(prompt) * 0.5))
+                if verbose:
+                    print(f"[bot] clipboard paste {'OK' if pasted else 'FAILED'} "
+                          f"({len(got)}/{len(prompt)} chars in composer)")
+            except Exception as e:
+                if verbose:
+                    print(f"[bot] clipboard paste error: {type(e).__name__}: {e}")
+            if not pasted:
+                try:
+                    await inp.fill(prompt, timeout=8000)
+                except Exception:
+                    await page.keyboard.insert_text(prompt)
             await page.wait_for_timeout(350)
             await page.keyboard.press("Enter")
             if verbose: print(f"[bot] prompt sent ({len(prompt)} chars)")
@@ -326,6 +425,12 @@ async def _send_prompt(page, prompt: str, verbose: bool = True) -> bool:
     return await _try()
 
 
+# How long a finished image may sit in the DOM while Gemini keeps streaming
+# prose before we interrupt and take it. Short, because the bytes are
+# already rendered — this is pure commentary latency.
+_POST_IMAGE_GRACE_S = 2.5
+
+
 async def _wait_for_image_element(page, timeout_s: float = 240.0, verbose: bool = True):
     """Poll the DOM for a rendered image. Returns the largest qualifying
     <img> locator, or None on timeout.
@@ -345,6 +450,7 @@ async def _wait_for_image_element(page, timeout_s: float = 240.0, verbose: bool 
         print(f"[bot] waiting (idle≤{timeout_s:.0f}s, hard≤{HARD_CAP_S:.0f}s) for image...")
     last_count = -1
     last_streaming = False
+    img_seen_at: Optional[float] = None   # when a full-size image first appeared
     while time.time() < hard_deadline and time.time() < idle_deadline:
         try:
             # Returns {count, biggest_w, biggest_h, has_data, has_blob, has_http}
@@ -358,6 +464,13 @@ async def _wait_for_image_element(page, timeout_s: float = 240.0, verbose: bool 
                         const src = i.src || '';
                         if (!src) continue;
                         if (src.startsWith('chrome-') || src.startsWith('chrome://')) continue;
+                        // Gemini's OWN UI art lives on gstatic (template
+                        // thumbnails, placeholders, sparkle icons). A 167x140
+                        // gstatic template webp was being picked as "the
+                        // generated image" whenever a prompt produced no image
+                        // at all, and then downloaded — which surfaced as a
+                        // confusing download failure instead of "no image".
+                        if (src.includes('gstatic.com')) continue;
                         // Filter clearly-avatar-sized elements (< 100x100).
                         if (r.width < 100 || r.height < 100) continue;
                         if (area > bestArea) { best = i; bestArea = area; }
@@ -391,6 +504,29 @@ async def _wait_for_image_element(page, timeout_s: float = 240.0, verbose: bool 
             # Reset the idle deadline while Gemini is still working.
             if streaming:
                 idle_deadline = time.time() + timeout_s
+            # The image is DONE the moment it's in the DOM at full size —
+            # everything Gemini streams after that is prose commentary we
+            # throw away. Waiting for natural idle meant paying for that
+            # chatter on every single frame (the dominant cost of a "why is
+            # the app slower than doing it by hand" render). Once a
+            # qualifying image has been present for _POST_IMAGE_GRACE_S
+            # while Gemini is still talking, interrupt with Stop and
+            # proceed — the same trick the sequential path already uses at
+            # the `image present mid-stream` branch below.
+            if area >= 150 * 150 and streaming:
+                if img_seen_at is None:
+                    img_seen_at = time.time()
+                elif (time.time() - img_seen_at) >= _POST_IMAGE_GRACE_S:
+                    if verbose:
+                        print("[bot] image present mid-stream — interrupting "
+                              "commentary to proceed")
+                    try:
+                        await _click_stop_response(page, verbose=False)
+                    except Exception:
+                        pass
+                    streaming = False   # fall through to the accept path
+            elif area < 150 * 150:
+                img_seen_at = None
             # Consider "ready" when we have a >= 150px image AND Gemini is
             # NOT currently streaming more content.
             if area >= 150 * 150 and not streaming:
@@ -409,7 +545,9 @@ async def _wait_for_image_element(page, timeout_s: float = 240.0, verbose: bool 
                 if best:
                     return best
         except Exception: pass
-        await asyncio.sleep(2.0)
+        # 1s poll rather than 2s — at 2s we routinely spent an extra second
+        # after the image was already on screen, on every frame.
+        await asyncio.sleep(1.0)
     if verbose: print("[bot] timed out waiting for image")
     return None
 
@@ -425,14 +563,15 @@ def _accept_fullres(save_path, label: str, verbose: bool) -> bool:
     judged by `lotus_imgutil` (format-agnostic — handles PNG and JPEG), so a
     downscaled preview is rejected no matter which format Gemini served."""
     try:
-        edge = lotus_imgutil.long_edge(save_path)
+        w, h = lotus_imgutil.image_size(save_path)
     except Exception:
-        edge = 0
-    if edge >= lotus_imgutil.MIN_FULLRES_LONG_EDGE:
+        w, h = 0, 0
+    edge = max(w, h)
+    if lotus_imgutil.is_fullres(save_path):
         if verbose:
             size = save_path.stat().st_size
             print(f"[bot] {label} → {save_path} "
-                  f"({edge}px long edge, {size // 1024} KB)")
+                  f"({w}x{h}, {size // 1024} KB)")
         return True
     # Low-res preview (or unreadable) — discard so we don't ship a thumbnail.
     try:
@@ -440,12 +579,403 @@ def _accept_fullres(save_path, label: str, verbose: bool) -> bool:
     except Exception:
         pass
     if verbose:
-        print(f"[bot] {label} returned low-res preview "
-              f"({edge}px long edge) — rejecting, will try next strategy")
+        print(f"[bot] {label} returned low-res image ({w}x{h}; full-res "
+              f"needs long edge >= {lotus_imgutil.MIN_FULLRES_LONG_EDGE} and "
+              f"short edge >= {lotus_imgutil.MIN_FULLRES_SHORT_EDGE}) — "
+              f"rejecting, will try next strategy")
     return False
 
 
 _STAGING_DIR = Path(os.path.expanduser("~/.lotus_auth/download_staging"))
+
+# How long to wait for Chrome to finish writing a natively-handled download
+# into staging. Generous enough for a ~10 MB full-res PNG on a slow disk,
+# but bounded so a frame Chrome never took can't stall the pipeline.
+_STAGING_WAIT_S = 20.0
+# How long _cdp_click keeps its CDP session (and therefore the
+# download-behaviour grant) alive after clicking, waiting for Chrome
+# to actually start and finish writing the file.
+_DOWNLOAD_HOLD_S = 45.0
+# Chrome can take a beat after the click before it even creates the
+# .crdownload. Never conclude "Chrome never took this one" before this
+# much has elapsed, or the file lands in staging/Downloads a moment
+# after we gave up — the "saved to the wrong place" bug.
+_STAGING_GRACE_S = 5.0
+
+# Playwright's download event is UNRELIABLE on a real-Chrome CDP attach:
+# lotus_preflight patches Browser.setDownloadBehavior (incl. its
+# `eventsEnabled: true`) to swallow the error real Chrome returns, because
+# raising there breaks connect_over_cdp entirely. Chrome consequently owns
+# the download and `expect_download` may simply never fire — so treat it as
+# a fast optional signal, not the primary route. The old 60 s value meant
+# every frame paid up to 120 s of dead waiting (two tiers) before the
+# staging recovery below, which is where the file actually is, ever ran.
+_DOWNLOAD_EVENT_TIMEOUT_MS = 8_000
+# How long to let Gemini swap its blob: preview for the full-res
+# http asset before attempting a download. See _download_image.
+_FINALISE_WAIT_S = 40.0
+
+# Learned once per session: does Playwright's download event actually fire
+# here? On a real-Chrome CDP attach it does not (see above), and paying the
+# timeout on EVERY frame is pure waste — 12 slides x 2 tiers x 8 s = ~3 min
+# of a run spent waiting for an event that structurally cannot arrive. The
+# first frame probes it; after that we click and go straight to watching
+# the filesystem. Left as None (unknown) on other platforms / bundled
+# Chromium, where the event does work and is the better route.
+_DL_EVENT_WORKS: Optional[bool] = None
+
+
+async def _cdp_click(page, locator) -> None:
+    """Click `locator` with RAW CDP input events instead of Playwright's
+    `.click()`, after re-granting download behavior on the same session.
+
+    Why this exists (measured 2026-08-18, Playwright 1.62 + Chrome 151, on a
+    clean single-account profile so the account was not a variable):
+
+        Playwright .click() + download grant  → NO file, anywhere
+        raw Input.dispatchMouseEvent + grant  → 1856x2304 full-res in staging
+
+    Same page, same button, same grant, seconds apart. A download started by a
+    Playwright-driven click is swallowed by Playwright's own (half-initialised)
+    download interception — `lotus_preflight` has to patch
+    `Browser.setDownloadBehavior` to swallow the protocol error real Chrome
+    returns, and what survives is an interception that captures the download
+    and delivers it nowhere: no `download` event AND no file on disk.
+
+    Dispatching the click over a plain CDP session sidesteps that path, so
+    Chrome handles the download natively and writes it to `downloadPath`,
+    where `_recover_from_staging` finds it.
+
+    NOTE: CLAUDE.md warns "don't replace expect_download with raw CDP clicks —
+    Chrome silently drops the file when there's no active CDP download
+    subscriber". That observation was made WITHOUT granting download behavior
+    first. The grant is what makes Chrome the subscriber; with it, this is the
+    only mechanism that produces a file. Keep the grant and the click together
+    — dropping either one reproduces the silent-failure bug.
+    """
+    try:
+        await locator.scroll_into_view_if_needed(timeout=4000)
+    except Exception:
+        pass
+    box = await locator.bounding_box(timeout=8000)
+    if not box:
+        raise RuntimeError("download button has no bounding box")
+    x = box["x"] + box["width"] / 2
+    y = box["y"] + box["height"] / 2
+
+    # The click MUST go over a CDP socket that Playwright does not own.
+    # `page.context.new_cdp_session(page)` is still Playwright's connection and
+    # the download is swallowed exactly as with `.click()` (measured). Opening
+    # our own WebSocket straight to the tab is what actually produces a file.
+    import json as _json
+    import urllib.request as _urlreq
+    import websockets as _ws
+
+    cdp_http = (os.environ.get("LOTUS_CDP_URL") or "http://127.0.0.1:9222").rstrip("/")
+    targets = _json.loads(
+        _urlreq.urlopen(f"{cdp_http}/json/list", timeout=8).read().decode())
+    page_url = (page.url or "")
+    tgt = next((t for t in targets
+                if t.get("type") == "page" and t.get("url") == page_url), None)
+    if tgt is None:   # fall back to any Gemini tab
+        tgt = next((t for t in targets
+                    if t.get("type") == "page"
+                    and "gemini.google.com" in t.get("url", "")), None)
+    if tgt is None or not tgt.get("webSocketDebuggerUrl"):
+        raise RuntimeError("could not locate a CDP target for the Gemini tab")
+
+    async with _ws.connect(tgt["webSocketDebuggerUrl"],
+                           max_size=40_000_000) as sock:
+        mid = 0
+
+        async def send(method, params):
+            nonlocal mid
+            mid += 1
+            await sock.send(_json.dumps(
+                {"id": mid, "method": method, "params": params}))
+            while True:
+                reply = _json.loads(await sock.recv())
+                if reply.get("id") == mid:
+                    return reply
+
+        for method in ("Browser.setDownloadBehavior", "Page.setDownloadBehavior"):
+            r = await send(method, {"behavior": "allow",
+                                    "downloadPath": str(_STAGING_DIR)})
+            if "error" not in r:
+                break
+        # Hover FIRST, let the hover toolbar materialise, then re-read the
+        # box. Gemini only renders the Share/Copy/Download controls while the
+        # pointer is over the image, so coordinates captured beforehand can
+        # point at a control that is not hit-testable yet — the press then
+        # lands on nothing and no download starts. This is precisely the
+        # difference between our click and a human's: the human hovers.
+        await send("Input.dispatchMouseEvent",
+                   {"type": "mouseMoved", "x": x, "y": y})
+        await asyncio.sleep(0.45)
+        try:
+            box2 = await locator.bounding_box(timeout=3000)
+            if box2:
+                x = box2["x"] + box2["width"] / 2
+                y = box2["y"] + box2["height"] / 2
+                await send("Input.dispatchMouseEvent",
+                           {"type": "mouseMoved", "x": x, "y": y})
+                await asyncio.sleep(0.15)
+        except Exception:
+            pass
+        await send("Input.dispatchMouseEvent",
+                   {"type": "mousePressed", "x": x, "y": y,
+                    "button": "left", "clickCount": 1, "buttons": 1})
+        await send("Input.dispatchMouseEvent",
+                   {"type": "mouseReleased", "x": x, "y": y,
+                    "button": "left", "clickCount": 1, "buttons": 0})
+
+        # HOLD THE SESSION OPEN UNTIL THE FILE LANDS.
+        #
+        # `Browser.setDownloadBehavior` is scoped to THIS CDP session. Chrome
+        # starts the download asynchronously, after the click returns. The old
+        # code left the `async with` block immediately, closing the socket
+        # within milliseconds — so whenever Chrome began the download after
+        # that close there was no subscriber holding the grant and the file was
+        # dropped silently: no error, no download event, nothing on disk.
+        #
+        # That is why downloads worked all evening and then stopped dead at
+        # 23:18 with no code change: as Gemini's responses slowed from ~20s to
+        # ~130s, download initiation slipped past the socket close. A human
+        # click never had this problem because it does not depend on a CDP
+        # session at all.
+        #
+        # Wait here, inside the session, until a new file appears (or the
+        # deadline passes). Cheap when the download is quick, decisive when
+        # it is not.
+        try:
+            _seen_before = {f.name for f in _STAGING_DIR.iterdir()} \
+                           if _STAGING_DIR.exists() else set()
+        except Exception:
+            _seen_before = set()
+        _hold_deadline = time.time() + _DOWNLOAD_HOLD_S
+        while time.time() < _hold_deadline:
+            await asyncio.sleep(0.5)
+            try:
+                now = {f.name for f in _STAGING_DIR.iterdir()}
+            except Exception:
+                continue
+            fresh = [n for n in (now - _seen_before)
+                     if not n.endswith(".crdownload")]
+            if fresh:
+                # Give the write a moment to finish before releasing the grant.
+                await asyncio.sleep(1.0)
+                break
+
+
+async def _click_and_capture(page, clickable, save_path: Path,
+                             verbose: bool, label: str) -> bool:
+    """Click a download control and get the resulting file to `save_path`.
+
+    Uses Playwright's download event when it's known to work, otherwise
+    clicks bare and recovers from whichever directory Chrome wrote into.
+    Either way the click happens exactly ONCE — re-clicking on a missing
+    event is what produced the duplicate `... (1).png` files.
+    """
+    global _DL_EVENT_WORKS
+    _t0 = time.time()
+
+    if _DL_EVENT_WORKS is False:
+        # Known-dead event: don't wait for it at all.
+        try:
+            await clickable()
+        except Exception as e:
+            if verbose:
+                print(f"[bot] {label}: click failed: {e}")
+            return False
+        return await _recover_from_staging(save_path, _t0, verbose)
+
+    try:
+        async with page.expect_download(
+                timeout=_DOWNLOAD_EVENT_TIMEOUT_MS) as dl_info:
+            await clickable()
+        dl = await dl_info.value
+        if _DL_EVENT_WORKS is None:
+            _DL_EVENT_WORKS = True
+            if verbose:
+                print("[bot] download event works here — using it")
+        return await _materialize_download(dl, save_path, _t0, verbose)
+    except Exception as e:
+        if _DL_EVENT_WORKS is None:
+            _DL_EVENT_WORKS = False
+            if verbose:
+                print(f"[bot] download event never fires here "
+                      f"({type(e).__name__}) — skipping the wait from now on")
+        elif verbose:
+            print(f"[bot] {label}: no download event ({type(e).__name__})")
+        # The click landed regardless — go find what Chrome saved.
+        return await _recover_from_staging(save_path, _t0, verbose)
+
+
+def _download_dirs() -> list:
+    """Every directory Chrome might have written a download into, most
+    likely first.
+
+    Watching ONLY the staging dir was the bug that made "the app doesn't
+    save images" look like a generation failure. Gemini's "Download
+    full-sized image" goes through Chrome's **Save-As** path, which obeys
+    `savefile.default_directory` — a DIFFERENT preference from
+    `download.default_directory`, and one Chrome rewrites at runtime to
+    whatever folder the user last saved into. `_ensure_download_prefs`
+    pins both at launch, but the savefile one drifts the moment anyone
+    does a manual Save-As, and it drifts permanently. Observed live: full
+    -res Frame1-10.jpeg landing in ~/Desktop/InstgramPost/Raw/Tech/EV2.0
+    while LOTUS watched an empty staging folder and marked every frame
+    failed.
+
+    So: read the profile's CURRENT prefs each call rather than trusting
+    what we wrote at launch, and scan every plausible target.
+    """
+    dirs: list = [_STAGING_DIR]
+    # Check BOTH profiles: `_PROFILE_DIR` here is the bundled-Chromium
+    # fallback profile, but the live session is normally the real Chrome
+    # that lotus_preflight launched on its own CDP profile — that's the
+    # one whose prefs actually govern where downloads land.
+    profiles = []
+    try:
+        import lotus_preflight
+        profiles.append(Path(lotus_preflight.DEFAULT_PROFILE_DIR))
+    except Exception:
+        profiles.append(Path(os.path.expanduser(
+            "~/.lotus_auth/chrome_cdp_profile")))
+    profiles.append(_PROFILE_DIR)
+    for prof in profiles:
+        try:
+            import json
+            prefs_path = prof / "Default" / "Preferences"
+            if not prefs_path.exists():
+                continue
+            prefs = json.loads(prefs_path.read_text(encoding="utf-8"))
+            for key in ("savefile", "download"):
+                d = (prefs.get(key) or {}).get("default_directory")
+                if d:
+                    dirs.append(Path(d))
+        except Exception:
+            continue
+    dirs.append(Path(os.path.expanduser("~/Downloads")))
+    seen, out = set(), []
+    for d in dirs:
+        try:
+            rd = d.resolve()
+        except Exception:
+            rd = d
+        if rd in seen:
+            continue
+        seen.add(rd)
+        if d.is_dir():
+            out.append(d)
+    return out
+
+
+def _answer_native_save_dialog(timeout_s: float = 6.0,
+                               verbose: bool = True) -> bool:
+    """Accept a native macOS Save panel if Chrome put one on screen.
+
+    Gemini's full-res download now goes through the File System Access API
+    (`showSaveFilePicker`). That ALWAYS opens a native save panel — Chrome's
+    `prompt_for_download: false` cannot suppress it — and Playwright cannot
+    complete it, because it is an OS window, not page content. The click
+    therefore produced no file, no download event, and a modal blocking the
+    run: the exact signature of every failed frame.
+
+    The panel already defaults to ~/.lotus_auth/download_staging (pinned by
+    lotus_preflight._ensure_download_prefs via savefile.default_directory), so
+    pressing Return accepts it and _recover_from_staging then claims the file.
+
+    macOS-only and best-effort — never raises, returns False if no panel
+    appeared. Requires the launching terminal to hold Accessibility permission.
+    """
+    if sys.platform != "darwin":
+        return False
+    probe = ('tell application "System Events" to tell process "Google Chrome" '
+             'to return (exists sheet 1 of window 1)')
+    deadline = time.time() + timeout_s
+    while time.time() < deadline:
+        try:
+            r = subprocess.run(["osascript", "-e", probe],
+                               capture_output=True, text=True, timeout=4)
+            if "true" in (r.stdout or "").lower():
+                subprocess.run(
+                    ["osascript", "-e",
+                     'tell application "System Events" to keystroke return'],
+                    capture_output=True, text=True, timeout=4)
+                if verbose:
+                    print("[bot] native Save panel detected (showSaveFilePicker) "
+                          "— accepted default location (staging)")
+                return True
+        except Exception:
+            pass
+        time.sleep(0.4)
+    return False
+
+
+async def _recover_from_staging(save_path: Path, since_ts: float,
+                                verbose: bool = True,
+                                wait_s: float | None = None) -> bool:
+    """Claim a natively-handled Chrome download, wherever Chrome put it.
+
+    Split out of `_materialize_download` because it must ALSO run when
+    `expect_download` never fires. The click still happened in that case and
+    Chrome still saved the file — the old code just fell straight through to
+    the next strategy, which re-clicked Download and produced the duplicate
+    `... (1).png` pairs found stranded in staging.
+    """
+    watch_start = time.time()
+    deadline = watch_start + (wait_s if wait_s is not None else _STAGING_WAIT_S)
+    last_size = -1
+    stable_since = 0.0
+    dirs = _download_dirs()
+    if verbose:
+        print(f"[bot] watching {len(dirs)} download dir(s): "
+              + ", ".join(str(d) for d in dirs))
+    try:
+        while time.time() < deadline:
+            entries = []
+            for d in dirs:
+                try:
+                    entries.extend(
+                        p for p in d.iterdir()
+                        if p.is_file() and not p.name.startswith(".")
+                        and p.stat().st_mtime >= since_ts - 2)
+                except Exception:
+                    continue
+            pending = [p for p in entries if p.name.endswith(".crdownload")]
+            fresh = [p for p in entries
+                     if not p.name.endswith(".crdownload")
+                     and p.stat().st_size > 4096]
+            if fresh:
+                newest = max(fresh, key=lambda p: p.stat().st_mtime)
+                size = newest.stat().st_size
+                # Require the size to hold steady before moving — Chrome
+                # renames .crdownload → final before the last block is
+                # necessarily flushed.
+                if size == last_size and size > 0:
+                    if stable_since and (time.time() - stable_since) >= 0.4:
+                        save_path.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.move(str(newest), str(save_path))
+                        if verbose:
+                            print(f"[bot] recovered native download from staging "
+                                  f"({newest.name}, {size // 1024} KB)")
+                        return True
+                    if not stable_since:
+                        stable_since = time.time()
+                else:
+                    last_size, stable_since = size, 0.0
+            elif not pending and (time.time() - watch_start) >= _STAGING_GRACE_S:
+                # Nothing landed and nothing is in flight — Chrome never took
+                # this one; don't burn the rest of the budget. Only after the
+                # grace period, though: bailing on the first poll is what left
+                # full-res files stranded in staging/Downloads.
+                break
+            await asyncio.sleep(0.4)
+    except Exception as e:
+        if verbose:
+            print(f"[bot] staging recovery failed: {e}")
+    return False
 
 
 async def _materialize_download(dl, save_path: Path, since_ts: float,
@@ -489,24 +1019,9 @@ async def _materialize_download(dl, save_path: Path, since_ts: float,
     # 3. Chrome kept it. Pick the newest file that appeared in staging since
     #    just before the click — matching on mtime rather than name because
     #    Chrome appends " (1)", " (2)" on collisions.
-    try:
-        if _STAGING_DIR.is_dir():
-            fresh = [p for p in _STAGING_DIR.iterdir()
-                     if p.is_file() and not p.name.startswith(".")
-                     and not p.name.endswith(".crdownload")
-                     and p.stat().st_mtime >= since_ts - 2
-                     and p.stat().st_size > 4096]
-            if fresh:
-                newest = max(fresh, key=lambda p: p.stat().st_mtime)
-                shutil.move(str(newest), str(save_path))
-                if verbose:
-                    print(f"[bot] recovered native download from staging "
-                          f"({newest.name})")
-                return True
-    except Exception as e:
-        if verbose:
-            print(f"[bot] staging recovery failed: {e}")
-    return False
+    #
+    #    Polls for completion — see `_recover_from_staging`.
+    return await _recover_from_staging(save_path, since_ts, verbose)
 
 
 # Gemini's DownloadGeneratedImage RPC (batchexecute rpcid "c8o8Fe") takes an
@@ -546,6 +1061,14 @@ async def _ensure_fullres_download_route(page, verbose: bool = True) -> None:
                           f"resolution={_DOWNLOAD_RES} from Gemini")
                 await route.continue_(post_data=urlencode(post, doseq=True))
                 return
+            if call[0] == "c8o8Fe" and verbose:
+                # Since ~2026-12 the restored "Download full-sized image"
+                # button sends the field itself (value 1 = 2K). Leave it; a
+                # low-res file now means the image was RENDERED small (see
+                # _strip_pixel_dims), not that the download dropped the size.
+                print(f"[bot] full-res route: page already sends "
+                      f"{len(inner)} fields (resolution={inner[4] if len(inner) > 4 else '?'})"
+                      f" — sending unmodified")
         except Exception as e:
             if verbose:
                 print(f"[bot] full-res route: could not rewrite c8o8Fe ({e}) — "
@@ -570,6 +1093,11 @@ async def _download_image(page, img_loc, save_to: str, verbose: bool = True) -> 
     FALLBACK: read <img src> and fetch directly (handles data:, blob:,
     http:). Used only if the Download button isn't available.
     """
+
+    # At most ONE Download click per frame — see the legacy tier below.
+    _already_clicked = False
+    _click_ts = time.time()
+
     save_path = Path(save_to)
     save_path.parent.mkdir(parents=True, exist_ok=True)
 
@@ -633,18 +1161,39 @@ async def _download_image(page, img_loc, save_to: str, verbose: bool = True) -> 
                 .locator('download-generated-image-button button, '
                          'button[aria-label="Download full-sized image"]')
                 .first)
+            if not await scoped_dl.count():
+                # Do NOT fail silently here. When Gemini moves this button the
+                # PRIMARY tier vanishes and we drop to the legacy force-click,
+                # which leaks the save into a native Save-As dialog — with no
+                # log line explaining why. That silence cost a full debugging
+                # session on 2026-08-19.
+                # Expected since 2026-09-22: the button is flag-gated off and
+                # the legacy "Download image" click below gets full-res only
+                # because _ensure_fullres_download_route adds the resolution.
+                if verbose:
+                    print("[bot] no <download-generated-image-button> on this "
+                          "image (expected since 2026-09-22) — using the "
+                          "'Download image' button + full-res route")
             if await scoped_dl.count():
                 try:
                     await scoped_dl.scroll_into_view_if_needed(timeout=4000)
                 except Exception:
                     pass
-                _t0 = time.time()
-                async with page.expect_download(timeout=60_000) as dl_info:
-                    await scoped_dl.click(timeout=15_000)
-                dl = await dl_info.value
-                if await _materialize_download(dl, save_path, _t0, verbose):
-                    if _accept_fullres(save_path, "downloaded via scoped button", verbose):
-                        return str(save_path)
+                # Reveal the hover toolbar the way a person does.
+                try:
+                    await img_loc.hover(timeout=4000)
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    pass
+                # Raw CDP click — a Playwright .click() here yields no file at
+                # all on a CDP-attached Chrome. See _cdp_click's docstring.
+                _click_ts = time.time()
+                _already_clicked = True
+                got = await _click_and_capture(
+                    page, lambda: _cdp_click(page, scoped_dl),
+                    save_path, verbose, "scoped button")
+                if got and _accept_fullres(save_path, "downloaded via scoped button", verbose):
+                    return str(save_path)
         except Exception as e:
             if verbose:
                 print(f"[bot] scoped-locator download failed: {e} — trying legacy path")
@@ -718,9 +1267,24 @@ async def _download_image(page, img_loc, save_to: str, verbose: bool = True) -> 
                                           bb["y"] + bb["height"]/2)
                     await page.wait_for_timeout(300)
             except Exception: pass
-            _t0 = time.time()
-            async with page.expect_download(timeout=60_000) as dl_info:
-                await dl_button.click(timeout=15_000, force=True)
+            if _already_clicked:
+                # DO NOT click Download a second time. The scoped tier already
+                # clicked; because the download event never fires on a
+                # CDP-attached Chrome we simply could not confirm it in time.
+                # Re-clicking is what produced the stranded `... (1).png`
+                # duplicate pairs in staging — two files, two Gemini requests,
+                # one image. Give the first click's file longer to land instead.
+                if verbose:
+                    print("[bot] legacy tier: NOT re-clicking (scoped tier "
+                          "already did) — waiting longer for that file")
+                got = await _recover_from_staging(
+                    save_path, _click_ts, verbose, wait_s=_STAGING_WAIT_S * 2)
+            else:
+                _click_ts = time.time()
+                _already_clicked = True
+                got = await _click_and_capture(
+                    page, lambda: _cdp_click(page, dl_button),
+                    save_path, verbose, "legacy button")
             # Clear the marker so subsequent slides don't race on it.
             try:
                 await page.evaluate(
@@ -728,10 +1292,8 @@ async def _download_image(page, img_loc, save_to: str, verbose: bool = True) -> 
                     ".forEach(el => el.removeAttribute('data-lotus-picked'))"
                 )
             except Exception: pass
-            dl = await dl_info.value
-            if await _materialize_download(dl, save_path, _t0, verbose):
-                if _accept_fullres(save_path, "downloaded via scoped button", verbose):
-                    return str(save_path)
+            if got and _accept_fullres(save_path, "downloaded via legacy button", verbose):
+                return str(save_path)
         else:
             if verbose:
                 print("[bot] no Download button found within this image's bubble — falling back")
@@ -1131,9 +1693,41 @@ async def _find_image_index_for_prompt(page, prompt_text: str,
         return -1
 
 
+async def _current_mode_label(page) -> str:
+    """Return Gemini's currently-selected model/level as shown on the mode
+    picker, without opening or changing anything.
+
+    The picker button's aria-label is "Open mode picker, currently <Model>
+    <Level>" (suffix added ~2026-06). We only read it, so this is safe to
+    call on every batch — it's what makes "why was this run slow?"
+    answerable from the log instead of guessable."""
+    try:
+        return await page.evaluate("""
+            () => {
+                const b = Array.from(document.querySelectorAll('button, [role="button"]'))
+                    .find(e => (e.getAttribute('aria-label') || '')
+                        .toLowerCase().trim().startsWith('open mode picker'));
+                if (!b) return '';
+                const a = (b.getAttribute('aria-label') || '').trim();
+                const i = a.toLowerCase().indexOf('currently');
+                return i >= 0 ? a.slice(i + 'currently'.length).trim() : a;
+            }
+        """) or ""
+    except Exception:
+        return ""
+
+
 async def _enable_thinking_mode(page, verbose: bool = False,
-                                thinking_level: str = "Extended") -> bool:
-    """Set Gemini's model to 3.1 Pro with the requested thinking level.
+                                thinking_level: str = "Extended",
+                                model: str = "3.1 Pro") -> bool:
+    """Set Gemini's model + thinking level via the composer's mode picker.
+
+    `model` is the menu label to select. Live menu as of 2026-08-19:
+    "3.5 Flash-Lite", "3.7 Flash", "3.1 Pro" (prefix-matched, so the
+    trailing blurb like "Advanced reasoning" need not be included).
+    Pass a falsy `thinking_level` to set the model only and leave the
+    thinking level untouched. Callers that want to leave the picker alone
+    entirely should simply not call this — see `_current_mode_label`.
 
     `thinking_level` is "Extended" or "Standard" — matched case-insensitively
     against the submenu items ("Standard Best for most questions" /
@@ -1155,7 +1749,9 @@ async def _enable_thinking_mode(page, verbose: bool = False,
     Returns True if both selections succeed or were already set; False if
     the picker can't be opened or either item is missing.
     """
-    wanted_level = (thinking_level or "Extended").strip()
+    # Empty/None means "leave the thinking level alone" — don't coerce it
+    # back to a default, or model-only callers silently get Extended.
+    wanted_level = (thinking_level or "").strip()
     try:
         await _dismiss_modals(page, verbose=False)
     except Exception: pass
@@ -1218,15 +1814,16 @@ async def _enable_thinking_mode(page, verbose: bool = False,
             if verbose: print(f"[bot] thinking-mode: pick {needle!r} err: {e}")
             return {"picked": False}
 
-    # Step 1 — pick model "3.1 Pro".
+    # Step 1 — pick the requested model.
+    wanted_model = (model or "3.1 Pro").strip()
     if not await _open_mode_picker():
         if verbose: print("[bot] thinking-mode: 'Open mode picker' button not found")
         return False
     await page.wait_for_timeout(600)
-    model_pick = await _pick_menu_item("3.1 pro")
+    model_pick = await _pick_menu_item(wanted_model.lower())
     if not model_pick.get("picked"):
         if verbose:
-            print("[bot] thinking-mode: '3.1 Pro' item not in menu. "
+            print(f"[bot] thinking-mode: {wanted_model!r} item not in menu. "
                   f"Seen: {model_pick.get('seen')}")
         try: await page.keyboard.press("Escape")
         except Exception: pass
@@ -1236,6 +1833,12 @@ async def _enable_thinking_mode(page, verbose: bool = False,
         print(f"[bot] thinking-mode: model {state} ({model_pick.get('label')!r})")
     await page.wait_for_timeout(500)
 
+    # Model-only mode — caller doesn't want the thinking level touched.
+    if not wanted_level:
+        try: await page.keyboard.press("Escape")
+        except Exception: pass
+        return True
+
     # Step 2 — set thinking level to Extended. Reopen the picker (menu
     # closes after the model click). "Thinking level X" is a submenu
     # trigger (aria-haspopup="true"): X is the *current* level, so the
@@ -1243,10 +1846,53 @@ async def _enable_thinking_mode(page, verbose: bool = False,
     # it opens a submenu containing:
     #   "Standard Best for most questions"
     #   "Extended Complex problem solving"
+    # SUPERSEDED 2026-08-19: Gemini flattened this menu. "Extended thinking
+    # Complex problem solving" is now a TOP-LEVEL sibling of the models, and
+    # the "Thinking level …" submenu trigger no longer exists. The flat-menu
+    # branch above handles the current UI; this submenu walk is kept only as a
+    # fallback for older builds.
     if not await _open_mode_picker():
         if verbose: print("[bot] thinking-mode: couldn't reopen picker for thinking level")
         return False
     await page.wait_for_timeout(600)
+
+    # Gemini FLATTENED this menu (observed live 2026-08-19): "Extended
+    # thinking Complex problem solving" is now a TOP-LEVEL item sitting
+    # beside the models, not behind a "Thinking level …" submenu trigger.
+    # The submenu walk below therefore never found its trigger and returned
+    # False, so the level was silently never applied — the model got set and
+    # thinking did not. Try the flat layout first, fall back to the submenu.
+    try:
+        flat = await page.evaluate(r"""
+            (want) => {
+                const items = Array.from(document.querySelectorAll('[role="menuitem"], gem-menu-item'))
+                    .filter(e => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; });
+                const norm = s => (s || '').toLowerCase().replace(/\s+/g, ' ').trim();
+                const target = items.find(e => norm(e.textContent).startsWith(want));
+                if (!target) return {found: false};
+                // Do NOT click a toggle that is already on — that would turn
+                // Extended thinking back OFF.
+                const state = target.getAttribute('aria-checked')
+                           || target.getAttribute('aria-selected');
+                const label = (target.textContent || '').trim().slice(0, 60);
+                if (state === 'true') return {found: true, already: true, label};
+                target.dispatchEvent(new MouseEvent('mouseenter', {bubbles: true}));
+                target.click();
+                return {found: true, already: false, label};
+            }
+        """, wanted_level.lower())
+    except Exception as e:
+        if verbose: print(f"[bot] thinking-mode: flat-menu probe err: {e}")
+        flat = {"found": False}
+    if flat.get("found"):
+        if verbose:
+            verb = "already set" if flat.get("already") else "selected"
+            print(f"[bot] thinking-mode: {verb} {flat.get('label')!r} (flat menu)")
+        await page.wait_for_timeout(400)
+        for _ in range(2):
+            try: await page.keyboard.press("Escape")
+            except Exception: pass
+        return True
 
     try:
         trigger = await page.evaluate("""
@@ -1334,6 +1980,14 @@ async def _enable_thinking_mode(page, verbose: bool = False,
     return True
 
 
+# Budget for waiting on Gemini's "Upload and tools" menu to finish painting
+# after a new chat: _CREATE_IMAGE_POLL_TRIES x _CREATE_IMAGE_POLL_MS per
+# attempt (~6 s), x3 attempts. Generous on purpose — losing this race silently
+# costs an entire batch, while an extra second here costs nothing.
+_CREATE_IMAGE_POLL_TRIES = 12
+_CREATE_IMAGE_POLL_MS = 500
+
+
 async def _select_create_image_tool(page, verbose: bool = False) -> bool:
     """ALWAYS enable Gemini's "Create image" tool for the current conversation.
 
@@ -1404,13 +2058,45 @@ async def _select_create_image_tool(page, verbose: bool = False) -> bool:
                 print(f"[bot] create-image: 'Upload and tools' not found (try {attempt})")
             await page.wait_for_timeout(600)
             continue
-        await page.wait_for_timeout(500)
 
-        try:
-            pick = await page.evaluate(_PICK_JS, True)
-        except Exception as e:
-            if verbose: print(f"[bot] create-image pick err (try {attempt}): {e}")
-            pick = {"found": False}
+        # Poll until the menu has finished rendering, instead of sampling it
+        # once after a flat 500 ms. Right after _start_new_chat, Gemini paints
+        # this menu in three stages: nothing (the click registers but no menu
+        # yet) -> a compact form carrying only 'Upload files' / 'Add from
+        # Drive' / 'More uploads' -> the full list, where 'Create image' first
+        # exists as a menuitemcheckbox. A single 500 ms sample lands on that
+        # boundary, so with only 3 attempts whether the tool got enabled was a
+        # coin flip — and when it lost, Gemini answered every prompt of the
+        # batch with prose instead of an image.
+        #
+        # We do NOT click 'More uploads' to force the compact form open: that
+        # is an upload-source submenu, not where the Create* items live, and
+        # clicking it can raise a file picker. The menu fills in on its own.
+        pick = {"found": False}
+        for probe_i in range(_CREATE_IMAGE_POLL_TRIES):
+            try:
+                probe = await page.evaluate(_PICK_JS, False)
+            except Exception as e:
+                if verbose: print(f"[bot] create-image probe err (try {attempt}): {e}")
+                probe = {"found": False}
+            if probe and probe.get("found"):
+                # Menu is ready — now re-run with doClick so the checkbox is
+                # actually ticked (skipped internally when already checked).
+                try:
+                    pick = await page.evaluate(_PICK_JS, True)
+                except Exception as e:
+                    if verbose: print(f"[bot] create-image pick err (try {attempt}): {e}")
+                    pick = {"found": False}
+                break
+            # Half-way through the budget, re-issue the open click once — this
+            # covers the case where the first click was swallowed outright
+            # rather than the menu merely being slow to paint.
+            if probe_i == _CREATE_IMAGE_POLL_TRIES // 2:
+                try:
+                    await page.evaluate(_OPEN_JS)
+                except Exception:
+                    pass
+            await page.wait_for_timeout(_CREATE_IMAGE_POLL_MS)
         try: await page.keyboard.press("Escape")
         except Exception: pass
         await page.wait_for_timeout(400)
@@ -1763,6 +2449,7 @@ async def _send_same_chat_strict(page, prompt: str,
     the tab on failure (which would wipe chat history). Just scrolls to
     the bottom, waits for the input to become enabled, fills, submits.
     Returns True only if the prompt was actually submitted."""
+    prompt = _strip_pixel_dims(prompt, verbose)
     deadline = time.time() + max_wait_s
     while time.time() < deadline:
         try:
@@ -1971,19 +2658,35 @@ async def _do_post_sequential_mode_singlechat(
         await _start_new_chat(page, verbose=verbose)
         await page.wait_for_timeout(1500)
         await _dismiss_modals(page, verbose=False)
-        # Pick thinking level for this chat batch. Empirically Extended
-        # thinking + long prompts (≥ ~1800 chars) cause Gemini to hang
-        # mid-generation with no streamed response. Downgrade to Standard
-        # when any prompt in the batch crosses the threshold; the chat's
-        # thinking level applies to every turn so we pick once per batch
-        # using the longest prompt in the group.
-        max_prompt_len = max((len(p) for p, _ in post_group), default=0)
-        thinking_level = "Standard" if max_prompt_len >= 1800 else "Extended"
-        if verbose:
-            print(f"[seq] thinking level for this chat: {thinking_level} "
-                  f"(max prompt = {max_prompt_len} chars)")
-        await _enable_thinking_mode(page, verbose=verbose,
-                                    thinking_level=thinking_level)
+        # Model / thinking level for this chat batch.
+        #
+        # Default is DON'T TOUCH THE PICKER — inherit whatever the account is
+        # on. Forcing 3.1 Pro + Extended (the old unconditional behaviour) is
+        # why app renders took minutes while generating the same prompt by
+        # hand took seconds: a reasoning model treats an image prompt as
+        # something to reason about and answers with prose, which then burns
+        # the MAX_REGEN nudge/regenerate loop below (up to 4 x 200 s per
+        # slide) before producing anything. Opt back in via
+        # `image.gemini_model` / `image.thinking_level` in ~/.lotus_config.json.
+        try:
+            import lotus_config
+            _icfg = lotus_config.load()["image"]
+            want_model = (_icfg.get("gemini_model") or "").strip()
+            want_level = (_icfg.get("thinking_level") or "").strip()
+        except Exception:
+            want_model, want_level = "", ""
+        if want_model:
+            if verbose:
+                print(f"[seq] forcing Gemini mode: {want_model}"
+                      + (f" / {want_level}" if want_level else ""))
+            await _enable_thinking_mode(page, verbose=verbose,
+                                        thinking_level=want_level,
+                                        model=want_model)
+        elif verbose:
+            # Read-only — tells us in the log which model actually served
+            # the batch, so a slow run is diagnosable after the fact.
+            print(f"[seq] Gemini mode left as-is (currently: "
+                  f"{await _current_mode_label(page) or 'unknown'})")
         # Select the Create-image tool so Gemini defaults to image gen.
         await _select_create_image_tool(page, verbose=verbose)
     except Exception as e:
@@ -2314,11 +3017,12 @@ async def _do_create_image(prompt: str, save_to: str,
     for attempt in (1, 2):
         if not await _goto_chat(page, verbose=verbose):
             return None
-        try:
-            await page.goto(GEMINI_URL, wait_until="domcontentloaded", timeout=30_000)
-            await page.wait_for_timeout(1500)
-        except Exception:
-            pass
+        # NOTE: _goto_chat already navigated to GEMINI_URL and waited for the
+        # composer. A second page.goto() here reloaded the whole app on EVERY
+        # frame — pure latency, and it reset the composer's tool state so the
+        # Create-image selection below had to be redone against a fresh DOM.
+        # Removed 2026-08-19; just let the page settle instead.
+        await page.wait_for_timeout(800)
         # Enable Gemini's "Create image" tool BEFORE sending. Gemini moved
         # image generation into the "Upload and tools" menu (2026-08) — without
         # selecting it, Gemini replies with a TEXT description and
@@ -2327,6 +3031,34 @@ async def _do_create_image(prompt: str, save_to: str,
         # (_do_create_image, used by create_image_and_download and the pipeline
         # reroute) was missing it. Must be re-selected after each navigation
         # since goto resets the composer's tool state.
+        # Explicitly select model + thinking level. Without this the picker
+        # is left on whatever Gemini defaulted the account to (Pro), which is
+        # NOT a choice Playwright ever made. The batch path has honoured
+        # `image.gemini_model` / `image.thinking_level` for a while; this
+        # path — the one `image.pipeline: "playwright"` actually uses — never
+        # touched the picker at all. Absent config keys leave it alone.
+        try:
+            import lotus_config
+            _icfg = lotus_config.load().get("image", {})
+            _want_model = (_icfg.get("gemini_model") or "").strip()
+            _want_level = (_icfg.get("thinking_level") or "").strip()
+        except Exception:
+            _want_model = _want_level = ""
+        if _want_model or _want_level:
+            if verbose:
+                print(f"[bot] selecting Gemini mode: "
+                      f"{_want_model or '(model unchanged)'}"
+                      + (f" / {_want_level} thinking" if _want_level else ""))
+            try:
+                ok = await _enable_thinking_mode(page, verbose=verbose,
+                                                 thinking_level=_want_level,
+                                                 model=_want_model or "3.1 Pro")
+                if verbose and not ok:
+                    print("[bot] WARNING: mode picker did not confirm the "
+                          "selection — Gemini may still be on its default")
+            except Exception as e:
+                if verbose:
+                    print(f"[bot] mode selection failed: {e}")
         await _select_create_image_tool(page, verbose=verbose)
         # On the retry, append an explicit image instruction. A first-attempt
         # timeout is most often a text-only reply (Thinking mode writes a

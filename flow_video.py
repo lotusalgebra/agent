@@ -80,6 +80,11 @@ _VALID_DURATIONS = ("4s", "6s", "8s", "10s")
 
 # ── Public availability gate ────────────────────────────────────────────
 
+def _is_flow_url(url: str) -> bool:
+    """Flow lives at flow.google.com/u/<N>/ now; labs.google/fx/tools/flow redirects there."""
+    return "flow.google.com" in url or ("labs.google" in url and "flow" in url)
+
+
 def is_available(verbose: bool = False) -> bool:
     """Cheap reachability check: CDP on :9222 responds and at least one tab
     is on labs.google. Does NOT validate login or Veo credits — those
@@ -88,10 +93,13 @@ def is_available(verbose: bool = False) -> bool:
     try:
         with urllib.request.urlopen(_CDP_URL.rstrip("/") + "/json", timeout=2) as r:
             tabs = json.loads(r.read())
-        on_flow = any("labs.google" in (t.get("url") or "") for t in tabs)
+        on_flow = any(_is_flow_url(t.get("url") or "") for t in tabs)
         if verbose:
             print(f"[flow-video] CDP reachable, flow tab present={on_flow}")
-        return on_flow
+        # A Flow tab doesn't need to be open already: _find_or_open_flow_page
+        # opens one. Requiring a pre-opened labs.google tab made every clip
+        # skip Flow and fall through to Grok (fixed 2026-11-02).
+        return True
     except Exception as e:
         if verbose:
             print(f"[flow-video] CDP not reachable: {e!r}")
@@ -191,7 +199,7 @@ async def _find_or_open_flow_page(browser, verbose: bool = True):
                 url = pg.url or ""
             except Exception:
                 url = ""
-            if "labs.google" in url and "flow" in url:
+            if _is_flow_url(url):
                 if verbose:
                     print(f"[flow-video] reusing existing tab: {url}")
                 return pg
@@ -299,6 +307,13 @@ async def _open_param_popover(page, verbose: bool = True) -> bool:
     gets a real pointer event (JS .click() is ignored)."""
     find_chip = """() => {
         const els = Array.from(document.querySelectorAll('button,[role=button]'));
+        // 2026-11 Flow redesign: the chip is aria-labelled "Settings trigger".
+        const named = els.find(e => /settings trigger/i.test(e.getAttribute('aria-label') || '') &&
+                                    e.getBoundingClientRect().width > 0);
+        if (named) {
+            const r = named.getBoundingClientRect();
+            return {x: r.x + r.width / 2, y: r.y + r.height / 2};
+        }
         const chip = els.find(e => {
             const t = (e.getAttribute('aria-label') || e.textContent || '');
             const r = e.getBoundingClientRect();
@@ -314,7 +329,7 @@ async def _open_param_popover(page, verbose: bool = True) -> bool:
         return {x: r.x + r.width / 2, y: r.y + r.height / 2};
     }"""
     rect = None
-    deadline = time.time() + 15.0
+    deadline = time.time() + 30.0  # a brand-new project renders the composer late
     while time.time() < deadline:
         try:
             rect = await page.evaluate(find_chip)
@@ -325,13 +340,14 @@ async def _open_param_popover(page, verbose: bool = True) -> bool:
         await page.wait_for_timeout(700)
     if not rect:
         if verbose:
-            print("[flow-video] param chip not found (after 15s wait)")
+            print("[flow-video] param chip not found (after 30s wait)")
         return False
     await page.mouse.click(rect["x"], rect["y"])
     await page.wait_for_timeout(700)
-    # Popover open == the aspect tabs are visible.
+    # Popover open == the aspect options are visible (tabs before the
+    # 2026-11 redesign, radios after it).
     ok = await page.evaluate("""() => {
-        return Array.from(document.querySelectorAll('[role=tab]'))
+        return Array.from(document.querySelectorAll('[role=tab],[role=radio]'))
             .some(e => /16:9|9:16/.test(e.textContent || '') &&
                        e.getBoundingClientRect().width > 0);
     }""")
@@ -340,15 +356,20 @@ async def _open_param_popover(page, verbose: bool = True) -> bool:
     return bool(ok)
 
 
-async def _click_pop(page, pattern: str, role: str = "tab",
+async def _click_pop(page, pattern: str, role: str = "radio",
                      verbose: bool = True) -> bool:
-    """Real-click a popover row by accessible-name substring. Radix tabs
-    honor genuine Playwright clicks (unlike JS .click())."""
+    """Real-click a popover row by accessible-name substring. Radix rows
+    honor genuine Playwright clicks (unlike JS .click()). The 2026-11 Flow
+    redesign turned the rows from tabs into radios, so try radio → tab →
+    button whatever role is asked for first."""
     try:
-        loc = page.get_by_role(role, name=re.compile(pattern, re.I))
-        if await loc.count() == 0 and role != "button":
-            loc = page.get_by_role("button", name=re.compile(pattern, re.I))
-        if await loc.count() == 0:
+        loc = None
+        for r in dict.fromkeys((role, "radio", "tab", "button")):
+            cand = page.get_by_role(r, name=re.compile(pattern, re.I))
+            if await cand.count() > 0:
+                loc = cand
+                break
+        if loc is None:
             return False
         await loc.first.click(timeout=3000)
         await page.wait_for_timeout(350)
@@ -367,21 +388,35 @@ async def _set_video_params(page, *, aspect: str, duration: str,
     if not await _open_param_popover(page, verbose=verbose):
         raise RuntimeError("couldn't open Flow param popover")
 
-    if not await _click_pop(page, r"Video", role="tab", verbose=verbose):
+    if not await _click_pop(page, r"Video$", verbose=verbose):
         raise RuntimeError("couldn't switch to Video mode")
     await page.wait_for_timeout(500)
 
-    # Video sub-mode: Frames = image-to-video, default (neither) = text-to-video.
-    if frames_mode:
-        await _click_pop(page, r"Frames", role="tab", verbose=verbose)  # SMOKE
-        await page.wait_for_timeout(300)
+    # Video sub-mode: Frames = image-to-video. Since the 2026-11 redesign
+    # the other option is "Ingredients" (and it is the default), so pick
+    # Frames explicitly for image-to-video; text-to-video uses Ingredients.
+    await _click_pop(page, r"Frames$" if frames_mode else r"Ingredients$", verbose=verbose)
+    await page.wait_for_timeout(300)
 
-    ok_a = await _click_pop(page, re.escape(aspect), role="tab", verbose=verbose)
-    ok_q = await _click_pop(page, r"^1x$|\b1x\b", role="tab", verbose=verbose)
-    ok_d = await _click_pop(page, rf"\b{re.escape(duration)}\b", role="tab", verbose=verbose)
+    ok_a = await _click_pop(page, re.escape(aspect) + "$", verbose=verbose)
+    ok_m = await _select_video_model(page, _video_model(), verbose=verbose)
+    ok_r = await _click_pop(page, r"^\s*720p$|720p$", verbose=verbose)
+    ok_d = await _click_pop(page, rf"(^|\s){re.escape(duration)}$", verbose=verbose)
+    # Quantity: labelled "x1" since the redesign ("1x" before). Flow defaults
+    # to x2, which silently doubles the credit spend.
+    ok_q = await _click_pop(page, r"^\s*(x1|1x)$", verbose=verbose)
+    await page.wait_for_timeout(500)
     if verbose:
-        print(f"[flow-video] params — Video:on Frames:{frames_mode} "
-              f"aspect({aspect}):{ok_a} 1x:{ok_q} dur({duration}):{ok_d}")
+        print(f"[flow-video] params — Video:on Frames:{frames_mode} aspect({aspect}):{ok_a} "
+              f"model({_video_model()}):{ok_m} 720p:{ok_r} dur({duration}):{ok_d} x1:{ok_q}")
+    if not (ok_a and ok_m and ok_d and ok_q):
+        raise RuntimeError("Flow video params not all set — refusing to spend credits")
+    cost = await _read_credit_cost(page)
+    cap = _max_credits()
+    if verbose:
+        print(f"[flow-video] Flow says this generation costs {cost} credits (cap {cap})")
+    if cost is None or cost > cap:
+        raise RuntimeError(f"credit guard: cost {cost} vs cap {cap} — not generating")
     # Close popover so it doesn't intercept the prompt input.
     try:
         await page.keyboard.press("Escape")
@@ -390,12 +425,75 @@ async def _set_video_params(page, *, aspect: str, duration: str,
     await page.wait_for_timeout(300)
 
 
+def _video_model() -> str:
+    """Flow video model to pick (accessible-name prefix in the model menu).
+    LOTUS_FLOW_VIDEO_MODEL → video.model in ~/.lotus_config.json → Omni 1.1
+    (the user's choice for cinematic clips, 2026-11-02). Others seen
+    2026-11-02: 'Veo 3.1 - Lite' / 'Veo 3.1 - Fast' / 'Veo 3.1 - Quality'."""
+    m = os.environ.get("LOTUS_FLOW_VIDEO_MODEL", "").strip()
+    if not m:
+        try:
+            import json as _json
+            cfg = _json.loads(Path(os.path.expanduser("~/.lotus_config.json")).read_text())
+            m = str((cfg.get("video") or {}).get("model") or "").strip()
+        except Exception:
+            m = ""
+    return m or "Omni 1.1"
+
+
+def _max_credits() -> int:
+    """Per-generation credit cap. Flow prints the exact cost in the
+    popover; above this we refuse to click Create. Default 15 covers one
+    8 s 720p Omni/Veo-Fast clip (12/10 on 2026-11-02) but not x2 or
+    Veo Quality (100)."""
+    try:
+        return int(os.environ.get("LOTUS_FLOW_MAX_CREDITS", "15"))
+    except ValueError:
+        return 15
+
+
+async def _read_credit_cost(page) -> Optional[int]:
+    txt = await page.evaluate(
+        "() => (document.body.innerText.match(/Generating will use\\s+([\\d,]+)\\s+credits?/i)||[])[1]||''")
+    try:
+        return int(txt.replace(",", "")) if txt else None
+    except ValueError:
+        return None
+
+
+async def _select_video_model(page, model: str, verbose: bool = True) -> bool:
+    """Pick the video model from the popover's dropdown (a button showing
+    the current model + 'arrow_drop_down'; options are menuitems)."""
+    try:
+        dd = page.locator("button", has_text=re.compile(r"Omni|Veo", re.I)) \
+                 .filter(has_text="arrow_drop_down").first
+        if await dd.count() == 0:
+            return False
+        if model.lower() in ((await dd.text_content()) or "").lower():
+            return True
+        await dd.click(timeout=3000)
+        await page.wait_for_timeout(500)
+        item = page.get_by_role("menuitem", name=re.compile(re.escape(model), re.I))
+        if await item.count() == 0:
+            if verbose:
+                print(f"[flow-video] model {model!r} not in Flow's menu")
+            await page.keyboard.press("Escape")
+            return False
+        await item.first.click(timeout=3000)
+        await page.wait_for_timeout(500)
+        return model.lower() in ((await dd.text_content()) or "").lower()
+    except Exception as e:
+        if verbose:
+            print(f"[flow-video] model select failed: {e}")
+        return False
+
+
 async def _restore_image_mode(page, verbose: bool = True) -> None:
     """Leave the project in Image mode so the mother's image pipeline
     (flow_bot) isn't left staring at a Video-mode composer."""
     try:
         if await _open_param_popover(page, verbose=False):
-            await _click_pop(page, r"Image", role="tab", verbose=False)
+            await _click_pop(page, r"Image$", verbose=False)
             await page.keyboard.press("Escape")
             await page.wait_for_timeout(200)
     except Exception:
@@ -405,17 +503,75 @@ async def _restore_image_mode(page, verbose: bool = True) -> None:
 # ── Upload / prompt / submit ────────────────────────────────────────────
 
 async def _upload_frame(page, image_path: str, verbose: bool = True) -> bool:
-    """Set the start frame on Flow's hidden file input (accept image/*)."""
+    """Set the start frame. Since the 2026-11 redesign Frames mode shows
+    Start/End slots; Start opens a "Select a frame image" dialog whose
+    "Upload media" button opens a native file chooser. Older UI had a
+    hidden <input type=file> — kept as a fallback."""
     try:
+        start = page.get_by_text("Start", exact=True)
+        if not (await start.count() > 0 and await start.first.is_visible()):
+            # A previous clip's frame still fills the slot: "Clear prompt"
+            # empties both the frame slots and the prompt text.
+            clear = page.get_by_role("button", name="Clear prompt")
+            if await clear.count() > 0:
+                await clear.first.click(timeout=3000)
+                await page.wait_for_timeout(800)
+        if await start.count() > 0 and await start.first.is_visible():
+            await start.first.click(timeout=4000)
+            await page.wait_for_timeout(900)
+            # A hidden cdk tooltip also reads "Upload media" — target the
+            # visible button, not the first text match.
+            up = page.get_by_role("button", name=re.compile(r"Upload media", re.I))
+            if await up.count() == 0:
+                up = page.locator("text=Upload media >> visible=true")
+            async with page.expect_file_chooser(timeout=8000) as fc_info:
+                await up.first.click(timeout=4000)
+            fc = await fc_info.value
+            await fc.set_files(image_path)
+            # The upload lands as a row named after the file; once it has
+            # finished, select that row and press "Add to prompt", which
+            # closes the picker and fills the Start slot.
+            name = Path(image_path).name
+            add = page.get_by_role("button", name=re.compile(r"^\s*Add to prompt\s*$", re.I))
+            filled = False
+            for _ in range(80):  # up to ~60 s for a 3 MB PNG
+                await page.wait_for_timeout(750)
+                if not await page.locator("text=Select a frame image >> visible=true").count():
+                    filled = True  # picker closed by itself
+                    break
+                row = page.locator(f"text={name} >> visible=true")
+                if await row.count() == 0:
+                    continue
+                busy = await page.evaluate(
+                    "() => /\\b\\d{1,2}%/.test(document.body.innerText)")  # upload % tile
+                if busy:
+                    continue
+                try:
+                    await row.last.click(timeout=2000)
+                    await page.wait_for_timeout(600)
+                    if await add.count() and await add.first.is_enabled():
+                        await add.first.click(timeout=3000)
+                        await page.wait_for_timeout(1200)
+                except Exception:
+                    continue
+            if not filled:
+                filled = not await page.locator("text=Select a frame image >> visible=true").count()
+            if verbose:
+                print(f"[flow-video] uploaded start frame {image_path} (slot filled: {filled})")
+            return bool(filled)
         inp = page.locator('input[type="file"]').first
-        await inp.set_input_files(image_path)  # SMOKE: confirm this is the frame input
+        await inp.set_input_files(image_path)
         await page.wait_for_timeout(1200)      # let Flow read + thumbnail it
         if verbose:
             print(f"[flow-video] uploaded frame {image_path}")
         return True
     except Exception as e:
         if verbose:
-            print(f"[flow-video] frame upload failed: {e}")
+            print(f"[flow-video] frame upload failed: {str(e).splitlines()[0]}")
+        try:  # don't leave the frame-picker dialog blocking the composer
+            await page.keyboard.press("Escape")
+        except Exception:
+            pass
         return False
 
 
@@ -452,7 +608,9 @@ async def _type_prompt(page, prompt: str, verbose: bool = True) -> bool:
 
 async def _click_create(page, verbose: bool = True) -> bool:
     try:
-        create = page.get_by_role("button", name="arrow_forward Create")
+        create = page.get_by_role("button", name="Start generation")  # 2026-11 redesign
+        if await create.count() == 0:
+            create = page.get_by_role("button", name="arrow_forward Create")
         if await create.count() == 0:
             create = page.get_by_role("button", name=re.compile(r"\bCreate\b"))
         await create.first.click(timeout=5000)
@@ -468,9 +626,52 @@ async def _click_create(page, verbose: bool = True) -> bool:
 # ── Wait + download (mirrors grok_video) ────────────────────────────────
 
 async def _snapshot_video_srcs(page) -> set:
-    return set(await page.evaluate("""() => Array.from(document.querySelectorAll('video'))
+    # Flow's media grid is virtualized and new results land at the TOP. If
+    # the grid has scrolled (an uploaded start frame pushes it), the new
+    # tile is not in the DOM at all and the watcher never sees it — that is
+    # how a finished clip got reported as "no video after 360s" on
+    # 2026-11-02. Scroll every scroller back to the top before looking.
+    await page.evaluate("""() => {
+        window.scrollTo(0, 0);
+        for (const e of document.querySelectorAll('*')) {
+            if (e.scrollTop > 0 && e.scrollHeight > e.clientHeight + 10) e.scrollTop = 0;
+        }
+    }""")
+    await page.wait_for_timeout(300)
+    # A finished clip first shows as <img alt="Generated video thumbnail">
+    # whose src IS the MP4 URL (flow.google.com/asb/…); it only becomes a
+    # <video> once hovered/played. Count both, or a done clip goes unseen.
+    return set(await page.evaluate("""() => Array.from(document.querySelectorAll(
+            'video, img[alt="Generated video thumbnail"]'))
         .map(v => v.currentSrc || v.src || '')
         .filter(s => s && (s.startsWith('http') || s.startsWith('blob:')))"""))
+
+
+async def _video_src_for_thumb(page, src: str) -> Optional[str]:
+    """`src` is a new entry from _snapshot_video_srcs. If it is already a
+    <video>, return it; if it is a 'Generated video thumbnail' <img>, hover
+    the tile until a <video> is mounted at the same spot and return its src
+    (None while the clip is still rendering)."""
+    kind = await page.evaluate("""(s) => { const e = [...document.querySelectorAll('video, img')]
+        .find(e => (e.currentSrc || e.src) === s); return e ? e.tagName : null; }""", src)
+    if kind == "VIDEO":
+        return src
+    if kind != "IMG":
+        return None
+    box = await page.evaluate("""(s) => { const e = [...document.querySelectorAll('img')]
+        .find(e => (e.currentSrc || e.src) === s); if (!e) return null; e.scrollIntoView({block: 'center'});
+        const r = e.getBoundingClientRect(); return {x: r.x, y: r.y, w: r.width, h: r.height}; }""", src)
+    if not box:
+        return None
+    for i in range(10):
+        await page.mouse.move(box["x"] + box["w"] / 2 + (i % 3), box["y"] + box["h"] / 2)
+        await page.wait_for_timeout(500)
+        v = await page.evaluate("""(b) => { const v = [...document.querySelectorAll('video')].find(v => {
+            const r = v.getBoundingClientRect(); return Math.abs(r.x - b.x) < 20 && Math.abs(r.y - b.y) < 20; });
+            return v ? (v.currentSrc || v.src) : null; }""", box)
+        if v:
+            return v
+    return None
 
 
 async def _wait_for_new_video(page, baseline: set, timeout: float,
@@ -485,9 +686,16 @@ async def _wait_for_new_video(page, baseline: set, timeout: float,
         new = srcs - baseline
         if new:
             src = next(iter(new))
-            if verbose:
-                print(f"[flow-video] new video after {time.time()-t0:.0f}s: {src[:80]}")
-            return src
+            # A thumbnail URL is NOT the video URL (they share a long prefix
+            # only), and while the clip renders it serves a 288x512 JPEG
+            # preview. Hover the tile until Flow mounts its <video>, and take
+            # that src. Bowl Theory, 2026-11-02: saving the thumbnail URL
+            # wrote three JPEGs named .mp4.
+            vsrc = await _video_src_for_thumb(page, src)
+            if vsrc:
+                if verbose:
+                    print(f"[flow-video] new video after {time.time()-t0:.0f}s: {vsrc[:80]}")
+                return vsrc
         if verbose and time.time() - last_log > 30:
             last_log = time.time()
             print(f"[flow-video] still rendering… ({int(timeout-(time.time()-t0))}s left)")
@@ -514,6 +722,10 @@ async def _download_video(page, src: str, save_to: str,
             if len(body) < 4096:
                 if verbose:
                     print("[flow-video] http body too small — treating as failure")
+                return None
+            if body[4:8] != b"ftyp":  # not an MP4 (e.g. a JPEG thumbnail preview)
+                if verbose:
+                    print(f"[flow-video] fetched {len(body)//1024} KB but it is not an MP4 — refusing to save")
                 return None
             save_path.write_bytes(body)
             if verbose:

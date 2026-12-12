@@ -23,6 +23,7 @@ Brand voice for drafts: `social.voice` in ~/.lotus_config.json.
 """
 
 import html
+import hmac
 import json
 import re
 import sqlite3
@@ -389,7 +390,7 @@ def _token_ok(handler) -> bool:
     except OSError:
         return False
     got = handler.headers.get("Authorization", "")
-    return bool(token) and got == f"Bearer {token}"
+    return bool(token) and hmac.compare_digest(got, f"Bearer {token}")
 
 
 def _reply(handler, code: int, obj) -> bool:

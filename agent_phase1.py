@@ -186,6 +186,16 @@ def _resolve_video_pipeline_choice() -> str:
 
 
 def _gen_video_chain(primary: str) -> list:
+    """Video engines to try, in order. Only the chosen engine by default: the
+    user wants Veo (Flow) clips, and a silent fall-through to Grok produced a
+    different model's footage (2026-11-02). Set `video.allow_fallback: true`
+    in ~/.lotus_config.json to try the other engine when the primary fails."""
+    try:
+        allow = bool(lotus_config.load().get("video", {}).get("allow_fallback", False))
+    except Exception:
+        allow = False
+    if not allow:
+        return [primary]
     natural = ["flow", "grok"]
     return [primary] + [e for e in natural if e != primary]
 
@@ -1063,6 +1073,24 @@ TOOL_SCHEMAS = [
         },
     }},
     {"type": "function", "function": {
+        "name": "insta_growth",
+        "description": (
+            "Instagram + YouTube growth via Claude: content ideas, a live audit of the page or "
+            "channel (@techengine.lab, @somendrayadav, TechEngine Lab YouTube), or improving a "
+            "pasted caption/hook/reel script. Use for 'give me ideas', 'what should I post', "
+            "'audit my Instagram/channel', 'what's working', 'improve this caption'. Prefer this "
+            "over ask_claude for anything about the user's own social accounts. Runs in the "
+            "background; tell the user the result will appear on the dashboard."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "request": {"type": "string", "description": "The user's request verbatim, including any pasted caption or script."},
+            },
+            "required": ["request"],
+        },
+    }},
+    {"type": "function", "function": {
         "name": "show_today",
         "description": "Show the user everything produced today: list files in today's parent folder (Techengine<MMDDYYYY>/) grouped by section, and refresh the dashboard's Today gallery. Use when the user asks for 'today', 'what did we make today', 'show output', 'gallery'.",
         "parameters": {"type": "object", "properties": {}, "required": []},
@@ -1734,6 +1762,7 @@ class LotusPhase1:
                                             **res)
                             result = f"Test: {'OK' if res.get('ok') else 'FAIL — ' + res.get('error','')[:120]}"
                     else:
+                        k = gemini_api.resolve_key(k)
                         res = gemini_api.test_key(k)
                         self._broadcast(type="gemini_test_result",
                                         preview=k[:6]+'…'+k[-4:] if len(k)>14 else '(short)',
@@ -2181,6 +2210,8 @@ class LotusPhase1:
                 return self._tool_reject_improved_prompt()
             if name == "ask_claude":
                 return self._tool_ask_claude(args.get("query", ""))
+            if name == "insta_growth":
+                return self._tool_insta_growth(args.get("request", ""))
             return f"Unknown tool: {name}"
         except Exception as e:
             return f"Tool {name} failed: {e}"
@@ -3525,6 +3556,34 @@ class LotusPhase1:
             f"What do you think, Somendra — should we use it, or try a different angle?"
         )
 
+    def _tool_insta_growth(self, request: str) -> str:
+        """Instagram/YouTube growth (ideas, audit, improve) via the insta-growth
+        and yt-* Claude skills, run through Claude Code headless (`claude -p`)
+        on the Pro login. Runs on a background thread — a live audit can take
+        several minutes — and lands on the dashboard's Claude card."""
+        import threading
+        q = (request or "").strip()
+        if not q:
+            return "insta_growth: empty request."
+
+        self._broadcast(type="claude_suggestion",
+                        query=q, response="", score=0, status="working")
+
+        def _run():
+            try:
+                import lotus_insta_growth
+                r = lotus_insta_growth.insta_growth(q)
+                header = f"[{r['mode']} · {r['account'] or 'account?'} · {r['platform']}]\n\n"
+                self._broadcast(type="claude_suggestion", query=q,
+                                response=header + r["text"], score=0, status="done")
+            except Exception as e:
+                self._broadcast(type="claude_suggestion", query=q,
+                                response=f"insta_growth failed: {e}", score=0, status="done")
+
+        threading.Thread(target=_run, daemon=True, name="insta-growth").start()
+        return ("Started the growth run with Claude. It can take a few minutes; "
+                "the result will appear on the dashboard's Claude card.")
+
     def _capture_claude_app_response(self, query: str) -> str:
         """Screencap the Claude.app window, OCR it, and return whatever comes
         after the echoed query. Best-effort — OCR is noisy, so also strip
@@ -4098,7 +4157,10 @@ class LotusPhase1:
             pass
 
         from prompts_parser import extract_candidates, validate_with_gemma
-        candidates = extract_candidates(md_text)
+        # include_motion: a film document's ACT PROMPT blocks must reach the
+        # prompts DB as kind='motion', or the pipeline never goes cinematic.
+        # Image packs have no motion blocks, so they load exactly as before.
+        candidates = extract_candidates(md_text, include_motion=True)
         print(f"[parse] extracted {len(candidates)} prompt-candidate(s)", flush=True)
 
         if not candidates:
@@ -4117,9 +4179,15 @@ class LotusPhase1:
                     "processing": True,
                     "processing_label": f"Gemma validating {i+1}/{len(candidates)}: {cand.get('title','')[:50]}",
                 })
-            cleaned = validate_with_gemma(cand, model=MODEL)
+            kind = cand.get("kind") or "image"
+            # Motion prompts are Veo instructions, not image prompts: the Gemma
+            # image validator would reject or rewrite them, so they pass through
+            # verbatim (still gated by the user's approval at prompt review).
+            cleaned = (cand.get("text") or "").strip() if kind == "motion" \
+                else validate_with_gemma(cand, model=MODEL)
             if cleaned:
-                out.append({"title": cand.get("title", ""), "text": cleaned})
+                out.append({"title": cand.get("title", ""), "text": cleaned,
+                            "kind": kind, "act": cand.get("act")})
                 print(f"[parse] {i+1}/{len(candidates)} OK — {cleaned[:70]}…", flush=True)
             else:
                 print(f"[parse] {i+1}/{len(candidates)} rejected ({cand.get('title','')[:40]})", flush=True)
@@ -4252,6 +4320,12 @@ class LotusPhase1:
                     "title":  pr.get("title", ""),
                     "text":   pr.get("text", ""),
                     "source": pr.get("source", "validated"),
+                    # Film documents: kind (asset/image/motion) + act number
+                    # are what make the pipeline cinematic and pair each clip
+                    # with its keyframe. Dropping them made every film load
+                    # as a plain image pack (fixed 2026-11-02).
+                    "kind":   pr.get("kind") or "image",
+                    "act":    pr.get("act"),
                 })
             else:
                 normalised.append({"title": "", "text": pr,
@@ -4581,6 +4655,10 @@ class LotusPhase1:
                 ]
             except Exception as e:
                 print(f"[reopen] prompt reload for {fid} failed ({e})", flush=True)
+        # Film documents: restore the two-phase state so approving the boards
+        # still hands off to the clips stage (reopen used to drop it).
+        p.cinematic = any(pr.get("kind") == "motion" for pr in p.prompts)
+        p.phase = "boards"
         # Reconstruct frames from disk using the generator's own derivation so
         # FrameN.png files map back to their originating prompt exactly.
         try:
@@ -4591,7 +4669,7 @@ class LotusPhase1:
                     "projects_root", "~/LotusAgent/Projects"))
             p.frames = []
             for i, prompt in enumerate(p.prompts):
-                if prompt.get("status") != "approved":
+                if prompt.get("status") != "approved" or prompt.get("kind") == "motion":
                     continue
                 section, slide_idx = slots[i]
                 try:
@@ -4699,9 +4777,15 @@ class LotusPhase1:
         # get DROPPED before we append fresh ones, otherwise the in-memory
         # frames list accumulates duplicates with the same id ("f2", "f2",
         # "f2") which makes the lightbox + per-frame actions ambiguous.
+        # Film documents: motion prompts are Veo instructions for the clips
+        # phase, never stills. Rendering them here sent "the soda bursts out
+        # of the bottle…" to Gemini as an image prompt (fixed 2026-11-02).
+        def _is_board(prompt) -> bool:
+            return prompt["status"] == "approved" and prompt.get("kind") != "motion"
+
         about_to_build_ids = {
             f"f{i+1}" for i, prompt in enumerate(p.prompts)
-            if prompt["status"] == "approved"
+            if _is_board(prompt)
         }
         if about_to_build_ids:
             before = len(p.frames)
@@ -4713,7 +4797,7 @@ class LotusPhase1:
                       f"entr{'y' if removed == 1 else 'ies'} before rebuild",
                       flush=True)
         for i, prompt in enumerate(p.prompts):
-            if prompt["status"] != "approved":
+            if not _is_board(prompt):
                 continue
             section, slide_idx = slots[i]
             try:

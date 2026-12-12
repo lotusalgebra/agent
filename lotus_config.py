@@ -59,6 +59,19 @@ def _default_config() -> dict:
             # Set via dashboard / POST /api/config/pipeline at runtime, or
             # with the LOTUS_GEN_IMAGE_PIPELINE env var at boot.
             "pipeline": "playwright",
+            # Gemini web-app model + thinking level that gemini_bot selects
+            # before generating. None = DON'T touch Gemini's mode picker at
+            # all; inherit whatever the signed-in account is already on.
+            #
+            # None is the default on purpose. Generating by hand is fast
+            # because the account sits on a fast model — forcing a reasoning
+            # model (3.1 Pro / Extended) makes Gemini *reason about* the
+            # image prompt and answer with prose, which is what the
+            # text-only regen loop in gemini_bot exists to fight. Set these
+            # to a menu label (e.g. "3.1 Pro" / "Extended") only when you
+            # deliberately want that behaviour back.
+            "gemini_model": None,
+            "thinking_level": None,
         },
         "video": {
             # Primary video-gen engine for the Flow Video pipeline. Fall-back
@@ -115,7 +128,11 @@ def google_authuser() -> int:
     none).
 
     Resolution order: LOTUS_GOOGLE_AUTHUSER env var, then `google.authuser`
-    in ~/.lotus_config.json, else 0 (previous hardcoded behaviour).
+    in ~/.lotus_config.json, else 1 — the ULTRA account
+    (technology@lotusalgebra.com), which is the account this install is meant
+    to drive. The fallback used to be 0, which silently pointed the bots at
+    the personal gmail whenever the config key went missing: same UI, same
+    "somendra yadav" name, no error, just the wrong (unpaid) account.
     """
     env = os.environ.get("LOTUS_GOOGLE_AUTHUSER", "").strip()
     if env.isdigit():
@@ -123,14 +140,14 @@ def google_authuser() -> int:
     try:
         v = load().get("google", {}).get("authuser")
         if isinstance(v, bool):
-            return 0
+            return 1   # bool guard -> Ultra default
         if isinstance(v, int) and v >= 0:
             return v
         if isinstance(v, str) and v.strip().isdigit():
             return int(v.strip())
     except Exception:
         pass
-    return 0
+    return 1   # ULTRA is the default account for this install
 
 
 # ── Parent folder (brand + date) ───────────────────────────────────────────

@@ -3,7 +3,7 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   Activity, Archive, Brain, Check, CheckCircle2, ChevronLeft, ChevronRight,
   CircleCheck, Clock, Download, FileText, FolderOpen, Grid3X3, Home, Image,
-  ImageOff, Inbox, LayoutGrid, Library, ListChecks, Maximize2, Mic,
+  ImageOff, Inbox, LayoutGrid, Library, ListChecks, Maximize2, Megaphone, Mic,
   MessageSquareReply, RefreshCw, Search, Send, Settings, Sparkles, StopCircle, Trash2, Workflow,
   X, Zap,
 } from 'lucide-react';
@@ -3752,219 +3752,6 @@ function HeroView({ voiceState }: {
   );
 }
 
-/* ══════════════════════════════════════════════════════════════════════
-   Social — Instagram / YouTube comment-reply review queue + audits.
-   Backed by lotus_social.py via /api/social/* (bearer token). LOTUS only
-   drafts; a reply is posted when, and only when, Approve is clicked here.
-   ══════════════════════════════════════════════════════════════════════ */
-interface SocialDraft {
-  id: number; platform: 'instagram' | 'youtube'; media_id: string; media_title: string;
-  comment_id: string; author: string; comment_text: string; comment_ts: string;
-  draft: string | null; status: string; reply_id: string | null; error: string | null;
-}
-interface SocialStatus {
-  mcp: Record<string, { ready: boolean; missing: string[] }>;
-  llm: string;
-  jobs: Record<string, { kind: string; state: string; error?: string;
-    result?: { new_comments?: number; drafted?: number; skipped?: number; platform: string; path: string; report?: string } }>;
-}
-
-function SocialView() {
-  const token = (() => { try { return localStorage.getItem('lotus_token') || ''; } catch { return ''; } })();
-  const auth = { Authorization: `Bearer ${token}` };
-  const [status, setStatus] = useState<SocialStatus | null>(null);
-  const [drafts, setDrafts] = useState<SocialDraft[]>([]);
-  const [filter, setFilter] = useState('pending');
-  const [edits, setEdits] = useState<Record<number, string>>({});
-  const [busy, setBusy] = useState<Record<number, boolean>>({});
-  const [err, setErr] = useState('');
-  const [report, setReport] = useState<{ platform: string; path: string; report: string } | null>(null);
-
-  const load = useCallback(async () => {
-    try {
-      const [s, d] = await Promise.all([
-        fetch('/api/social/status', { headers: auth }),
-        fetch(`/api/social/drafts?status=${filter}`, { headers: auth }),
-      ]);
-      if (s.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
-      const sj: SocialStatus = await s.json();
-      setStatus(sj);
-      setDrafts((await d.json()).drafts || []);
-      for (const [k, j] of Object.entries(sj.jobs || {}))
-        if (k.startsWith('audit:') && j.state === 'done' && j.result?.report)
-          setReport({ platform: j.result.platform, path: j.result.path, report: j.result.report });
-    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filter, token]);
-
-  useEffect(() => {
-    const first = setTimeout(load, 0);
-    const t = setInterval(load, 5000);
-    return () => { clearTimeout(first); clearInterval(t); };
-  }, [load]);
-
-  const start = async (kind: 'fetch' | 'audit', platform: string) => {
-    setErr('');
-    const r = await fetch(`/api/social/${kind}`, {
-      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ platform }),
-    });
-    const j = await r.json();
-    if (!r.ok) setErr(j.missing ? `${j.error}: ${j.missing.join('; ')}` : (j.error || `HTTP ${r.status}`));
-    load();
-  };
-
-  const decide = async (d: SocialDraft, action: 'approve' | 'reject') => {
-    setBusy(b => ({ ...b, [d.id]: true })); setErr('');
-    try {
-      const body = action === 'approve' && edits[d.id] !== undefined ? { text: edits[d.id] } : {};
-      const r = await fetch(`/api/social/drafts/${d.id}/${action}`, {
-        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
-      });
-      const j = await r.json();
-      if (!r.ok) setErr(`#${d.id}: ${j.error || r.status}`);
-    } finally { setBusy(b => ({ ...b, [d.id]: false })); load(); }
-  };
-
-  const tone = (p: string) => p === 'instagram' ? '#e1306c' : '#ff0000';
-  const panel = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
-
-  return (
-    <div className="h-full overflow-y-auto px-6 py-6">
-      <div className="max-w-[1100px] mx-auto">
-        <div className="flex items-center gap-3 mb-1">
-          <MessageSquareReply size={20} color="#e1306c" />
-          <h2 className="text-xl font-semibold text-white">Social</h2>
-          {status && <span className="text-[11px] text-slate-500 ml-2">brain: {status.llm}</span>}
-        </div>
-        <p className="text-[13px] text-slate-400 mb-5">
-          LOTUS drafts replies to new comments. <b className="text-slate-200">Nothing is posted until you click Approve.</b> Edit a
-          draft before approving; drafts with a <code>[PLACEHOLDER]</code> need a fact only you know.
-        </p>
-
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-5">
-          {(['instagram', 'youtube'] as const).map(p => {
-            const st = status?.mcp?.[p];
-            const job = (k: string) => status?.jobs?.[`${k}:${p}`];
-            const running = (k: string) => job(k)?.state === 'running';
-            return (
-              <div key={p} className="rounded-xl p-4" style={panel}>
-                <div className="flex items-center gap-2 mb-2">
-                  <span className="w-2 h-2 rounded-full" style={{ background: st?.ready ? '#10b981' : '#64748b' }} />
-                  <span className="text-[14px] font-semibold text-white">{p === 'youtube' ? 'YouTube' : 'Instagram'}</span>
-                  <span className="text-[11px] text-slate-500">{st?.ready ? 'connected' : 'not set up'}</span>
-                </div>
-                {st && !st.ready && (
-                  <ul className="text-[11px] text-slate-500 mb-2 list-disc pl-4">
-                    {st.missing.map(m => <li key={m} className="break-all">{m}</li>)}
-                  </ul>
-                )}
-                <div className="flex gap-2 flex-wrap">
-                  <button disabled={!st?.ready || running('fetch')} onClick={() => start('fetch', p)}
-                    className="px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
-                    style={{ background: tone(p), color: '#fff' }}>
-                    {running('fetch') ? 'Drafting…' : 'Draft replies'}
-                  </button>
-                  <button disabled={!st?.ready || running('audit')} onClick={() => start('audit', p)}
-                    className="px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
-                    style={{ background: '#1e293b', color: '#cbd5e1' }}>
-                    {running('audit') ? 'Auditing…' : 'Run audit'}
-                  </button>
-                </div>
-                {(['fetch', 'audit'] as const).map(k => job(k)?.state === 'error' && (
-                  <div key={k} className="text-[11px] mt-2" style={{ color: '#fca5a5' }}>{k}: {job(k)?.error}</div>
-                ))}
-                {job('fetch')?.state === 'done' && job('fetch')?.result && (
-                  <div className="text-[11px] text-slate-500 mt-2">
-                    last run: {job('fetch')?.result?.new_comments ?? 0} new · {job('fetch')?.result?.drafted ?? 0} drafted · {job('fetch')?.result?.skipped ?? 0} skipped
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {err && <div className="rounded-lg px-3 py-2 mb-4 text-[12px]" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{err}</div>}
-
-        <div className="flex items-center gap-2 mb-3">
-          {['pending', 'posted', 'skipped', 'rejected', 'failed', 'all'].map(f => (
-            <button key={f} onClick={() => setFilter(f)}
-              className="px-2.5 py-1 rounded-md text-[11.5px] capitalize"
-              style={{ background: filter === f ? '#e1306c22' : '#0b1020', color: filter === f ? '#f9a8d4' : '#94a3b8',
-                       border: `1px solid ${filter === f ? '#e1306c55' : 'rgba(255,255,255,0.08)'}` }}>
-              {f}
-            </button>
-          ))}
-          <button onClick={load} title="Refresh" className="ml-auto px-2 py-1 rounded-md" style={{ background: '#1e293b', color: '#cbd5e1' }}>
-            <RefreshCw size={13} />
-          </button>
-        </div>
-
-        {drafts.length === 0 && <div className="text-[13px] text-slate-500 py-8 text-center">No {filter === 'all' ? '' : filter} drafts.</div>}
-        <div className="space-y-3">
-          {drafts.map(d => {
-            const text = edits[d.id] ?? d.draft ?? '';
-            const actionable = ['pending', 'failed', 'skipped'].includes(d.status);
-            const hasPlaceholder = /\[[A-Z][A-Z0-9 _/-]{1,40}\]/.test(text);
-            return (
-              <div key={d.id} className="rounded-xl p-4" style={panel}>
-                <div className="flex items-center gap-2 text-[11px] text-slate-500 mb-1">
-                  <span className="font-semibold capitalize" style={{ color: tone(d.platform) }}>{d.platform}</span>
-                  <span className="truncate max-w-[420px]" title={d.media_title}>· {d.media_title || d.media_id}</span>
-                  <span className="ml-auto">#{d.id} · {d.status}</span>
-                </div>
-                <div className="text-[13px] text-slate-200 mb-2">
-                  <span className="text-slate-400">@{d.author}:</span> {d.comment_text}
-                </div>
-                {actionable ? (
-                  <textarea value={text} rows={2}
-                    onChange={e => setEdits(x => ({ ...x, [d.id]: e.target.value }))}
-                    placeholder="Write a reply…"
-                    className="w-full px-3 py-2 rounded-lg text-[13px] text-slate-100 outline-none resize-y"
-                    style={{ background: '#0b1020', border: `1px solid ${hasPlaceholder ? '#f59e0b88' : 'rgba(255,255,255,0.1)'}` }} />
-                ) : (
-                  d.draft && <div className="text-[13px] text-emerald-300/90 pl-3 border-l-2 border-emerald-500/40">{d.draft}</div>
-                )}
-                {d.error && <div className="text-[11px] mt-1" style={{ color: d.status === 'failed' ? '#fca5a5' : '#fbbf24' }}>{d.error}</div>}
-                {actionable && (
-                  <div className="flex gap-2 mt-2">
-                    <button disabled={busy[d.id] || !text.trim() || hasPlaceholder} onClick={() => decide(d, 'approve')}
-                      title={hasPlaceholder ? 'Fill the [PLACEHOLDER] first' : 'Post this reply'}
-                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
-                      style={{ background: '#10b981', color: '#04120c' }}>
-                      <Send size={13} /> {busy[d.id] ? 'Posting…' : 'Approve & post'}
-                    </button>
-                    {d.status !== 'skipped' && (
-                      <button disabled={busy[d.id]} onClick={() => decide(d, 'reject')}
-                        className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] disabled:opacity-40"
-                        style={{ background: '#1e293b', color: '#cbd5e1' }}>
-                        <X size={13} /> Reject
-                      </button>
-                    )}
-                  </div>
-                )}
-              </div>
-            );
-          })}
-        </div>
-
-        {report && (
-          <div className="rounded-xl p-4 mt-6" style={panel}>
-            <div className="flex items-center gap-2 mb-2">
-              <FileText size={15} color="#a78bfa" />
-              <span className="text-[14px] font-semibold text-white capitalize">{report.platform} audit</span>
-              <span className="text-[11px] text-slate-500 ml-2 truncate">{report.path}</span>
-              <button onClick={() => setReport(null)} className="ml-auto text-slate-500"><X size={14} /></button>
-            </div>
-            <pre className="text-[12.5px] text-slate-300 whitespace-pre-wrap font-sans">{report.report}</pre>
-          </div>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function GalleryTab() {
   const [runs, setRuns] = useState<HistRun[]>([]);
   const [stats, setStats] = useState<{runs: number; frames: number; approved: number} | null>(null);
@@ -6846,12 +6633,1017 @@ function ClaudeOverlay({ claude, onClose, onRetry, onApprove, onSpeak }: {
   );
 }
 
+
+/* ══════════════════════════════════════════════════════════════════════
+   FLOW BACKFILL — paste a Google Flow project URL, pull every asset down
+   at upscaled size (stills 4K, clips 1080p), and browse the result as a
+   grid. Backed by flow_backfill.py via /api/flow/*.
+
+   The grid deliberately mirrors Flow's own tile layout — same aspect-
+   preserving tiles, same caption-under-tile — so a frame here can be
+   matched against the corresponding element in Flow by eye.
+
+   This renders identically in the Mac app: the .app loads this same
+   bundle over HTTP from whichever mother holds :8766, so there is no
+   separate app-side grid to keep in sync.
+   ══════════════════════════════════════════════════════════════════════ */
+/* ══════════════════════════════════════════════════════════════════════
+   Publish — finished Shorts -> YouTube Shorts + Instagram Reel (vidIQ).
+   Backed by lotus_publish.py via /api/publish/* (bearer token). Everything
+   is reviewed here first; Approve sends it live (or schedules it) and is
+   the only thing that does. Posting through vidIQ costs no credits.
+   ══════════════════════════════════════════════════════════════════════ */
+interface PublishPost {
+  id: number; video_path: string; project: string; duration_s: number; width: number; height: number;
+  yt_title: string | null; yt_description: string | null; yt_tags: string[]; ig_caption: string | null;
+  yt_privacy: string | null; publish_at: string | null; status: string; post_id: string | null;
+  result: unknown; notes: string | null; error: string | null; created: string; approved_at: string | null;
+}
+type PublishEdit = Partial<Pick<PublishPost, 'yt_title' | 'yt_description' | 'ig_caption' | 'yt_privacy' | 'publish_at'>> & { tags?: string };
+
+function PublishView() {
+  const token = (() => { try { return localStorage.getItem('lotus_token') || ''; } catch { return ''; } })();
+  const auth = { Authorization: `Bearer ${token}` };
+  const [posts, setPosts] = useState<PublishPost[]>([]);
+  const [filter, setFilter] = useState('review');
+  const [edits, setEdits] = useState<Record<number, PublishEdit>>({});
+  const [busy, setBusy] = useState<Record<number, boolean>>({});
+  const [confirmId, setConfirmId] = useState<number | null>(null);
+  const [video, setVideo] = useState('');
+  const [err, setErr] = useState('');
+  const [jobs, setJobs] = useState<Record<string, { state: string; error?: string }>>({});
+
+  const load = useCallback(async () => {
+    try {
+      const [r, s] = await Promise.all([
+        fetch(`/api/publish/posts?status=${filter}`, { headers: auth }),
+        fetch('/api/publish/status', { headers: auth }),
+      ]);
+      if (r.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
+      setPosts((await r.json()).posts || []);
+      setJobs((await s.json()).jobs || {});
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, token]);
+
+  useEffect(() => {
+    const first = setTimeout(load, 0);
+    const t = setInterval(load, 5000);
+    return () => { clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  const post = async (url: string, body: object) => {
+    const r = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    return j;
+  };
+
+  const prepare = async () => {
+    setErr('');
+    try { await post('/api/publish/prepare', { video: video.trim() }); setVideo(''); setFilter('review'); }
+    catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    load();
+  };
+
+  const fieldsOf = (p: PublishPost) => {
+    const e = edits[p.id] || {};
+    const out: Record<string, unknown> = {};
+    for (const k of ['yt_title', 'yt_description', 'ig_caption', 'yt_privacy', 'publish_at'] as const)
+      if (e[k] !== undefined) out[k] = e[k] === '' && k === 'publish_at' ? null : e[k];
+    if (e.tags !== undefined) out.yt_tags = e.tags.split(',').map(t => t.trim()).filter(Boolean);
+    return out;
+  };
+
+  const act = async (p: PublishPost, action: 'update' | 'approve' | 'reject' | 'refresh') => {
+    setBusy(b => ({ ...b, [p.id]: true })); setErr('');
+    try {
+      await post(`/api/publish/posts/${p.id}/${action}`, action === 'update' || action === 'approve' ? fieldsOf(p) : {});
+      if (action !== 'refresh') setEdits(x => { const n = { ...x }; delete n[p.id]; return n; });
+    } catch (e) { setErr(`#${p.id}: ${e instanceof Error ? e.message : String(e)}`); }
+    finally { setBusy(b => ({ ...b, [p.id]: false })); setConfirmId(null); load(); }
+  };
+
+  const val = <K extends keyof PublishEdit>(p: PublishPost, k: K, fallback: string) =>
+    (edits[p.id]?.[k] as string | undefined) ?? fallback;
+  const set = (p: PublishPost, k: keyof PublishEdit, v: string) =>
+    setEdits(x => ({ ...x, [p.id]: { ...(x[p.id] || {}), [k]: v } }));
+
+  const panel = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+  const input = 'w-full rounded-lg px-3 py-2 text-[13px] text-slate-100 outline-none';
+  const inputStyle = { background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' };
+  const tone: Record<string, string> = { review: '#fbbf24', approved: '#60a5fa', publishing: '#60a5fa', scheduled: '#a78bfa',
+                                         published: '#10b981', failed: '#ef4444', rejected: '#64748b' };
+  const preparing = Object.entries(jobs).filter(([k, j]) => k.startsWith('prepare:') && j.state === 'running');
+  const toLocal = (iso: string | null) => iso ? iso.slice(0, 16) : '';
+  const fromLocal = (v: string) => {
+    if (!v) return '';
+    const off = -new Date(v).getTimezoneOffset(); const sign = off >= 0 ? '+' : '-';
+    const hh = String(Math.floor(Math.abs(off) / 60)).padStart(2, '0'); const mm = String(Math.abs(off) % 60).padStart(2, '0');
+    return `${v}:00${sign}${hh}:${mm}`;
+  };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1100px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Send size={20} color="#22c55e" />
+          <h2 className="text-xl font-semibold text-white">Publish</h2>
+          <span className="text-[11px] text-slate-500 ml-2">YouTube Shorts @techenginelab + Instagram Reel @techengine.lab · via vidIQ · 0 credits</span>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          Check the video and every word below. <b className="text-slate-200">Approve sends it live on both accounts</b> (or at the
+          scheduled time). Nothing is uploaded or posted before that click.
+        </p>
+
+        <div className="rounded-xl p-4 mb-5 flex gap-2 items-center" style={panel}>
+          <input value={video} onChange={e => setVideo(e.target.value)} placeholder="Path to the finished Short (.mp4 / .mov)"
+            className={input} style={inputStyle} />
+          <button disabled={!video.trim()} onClick={prepare}
+            className="px-3 py-2 rounded-lg text-[12px] font-semibold whitespace-nowrap disabled:opacity-40"
+            style={{ background: '#22c55e', color: '#06210f' }}>Prepare post</button>
+        </div>
+        {preparing.length > 0 && <div className="text-[12px] text-slate-400 mb-3">Writing title &amp; caption for {preparing.map(([k]) => k.slice(8)).join(', ')}…</div>}
+        {Object.entries(jobs).filter(([k, j]) => k.startsWith('prepare:') && j.state === 'error').map(([k, j]) => (
+          <div key={k} className="text-[12px] mb-2" style={{ color: '#fca5a5' }}>{k.slice(8)}: {j.error}</div>))}
+        {err && <div className="rounded-lg px-3 py-2 mb-4 text-[12px]" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{err}</div>}
+
+        <div className="flex items-center gap-2 mb-3">
+          {['review', 'scheduled', 'published', 'failed', 'rejected', 'all'].map(f => (
+            <button key={f} onClick={() => setFilter(f)} className="px-2.5 py-1 rounded-md text-[11.5px] capitalize"
+              style={{ background: filter === f ? '#22c55e22' : '#0b1020', color: filter === f ? '#86efac' : '#94a3b8',
+                       border: `1px solid ${filter === f ? '#22c55e55' : 'rgba(255,255,255,0.08)'}` }}>{f}</button>
+          ))}
+          <button onClick={load} title="Refresh" className="ml-auto px-2 py-1 rounded-md" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+            <RefreshCw size={13} />
+          </button>
+        </div>
+        {posts.length === 0 && <div className="text-[13px] text-slate-500 py-8 text-center">No {filter === 'all' ? '' : filter} posts.</div>}
+
+        <div className="space-y-4">
+          {posts.map(p => {
+            const editable = p.status === 'review';
+            const title = val(p, 'yt_title', p.yt_title || '');
+            return (
+              <div key={p.id} className="rounded-xl p-4 grid gap-4" style={{ ...panel, gridTemplateColumns: '240px 1fr' }}>
+                <div>
+                  <video src={`/api/publish/posts/${p.id}/video?token=${encodeURIComponent(token)}`} controls preload="metadata"
+                    className="w-[240px] rounded-lg" style={{ aspectRatio: '9 / 16', background: '#000' }} />
+                  <div className="text-[11px] text-slate-500 mt-2 break-all">{p.video_path}</div>
+                  <div className="text-[11px] text-slate-500">{p.duration_s?.toFixed(1)} s · {p.width}×{p.height}</div>
+                </div>
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] text-slate-400">#{p.id}</span>
+                    <span className="px-2 py-0.5 rounded text-[11px] font-semibold capitalize" style={{ background: `${tone[p.status] || '#64748b'}22`, color: tone[p.status] || '#94a3b8' }}>{p.status}</span>
+                    {p.approved_at && <span className="text-[11px] text-slate-500">approved {p.approved_at.slice(0, 16).replace('T', ' ')}</span>}
+                  </div>
+                  {p.notes && <div className="text-[12px] rounded-lg px-3 py-2" style={{ background: '#78350f44', color: '#fde68a' }}>Check: {p.notes}</div>}
+                  {p.error && <div className="text-[12px] rounded-lg px-3 py-2" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{p.error}</div>}
+
+                  <label className="block text-[11px] text-slate-400">YouTube title <span className="text-slate-600">({title.length}/100)</span>
+                    <input disabled={!editable} value={title} onChange={e => set(p, 'yt_title', e.target.value)} className={input} style={inputStyle} /></label>
+                  <label className="block text-[11px] text-slate-400">YouTube description
+                    <textarea disabled={!editable} rows={4} value={val(p, 'yt_description', p.yt_description || '')} onChange={e => set(p, 'yt_description', e.target.value)} className={input} style={inputStyle} /></label>
+                  <label className="block text-[11px] text-slate-400">YouTube tags (comma separated)
+                    <input disabled={!editable} value={val(p, 'tags', (p.yt_tags || []).join(', '))} onChange={e => set(p, 'tags', e.target.value)} className={input} style={inputStyle} /></label>
+                  <label className="block text-[11px] text-slate-400">Instagram caption <span className="text-slate-600">({val(p, 'ig_caption', p.ig_caption || '').length}/2200)</span>
+                    <textarea disabled={!editable} rows={5} value={val(p, 'ig_caption', p.ig_caption || '')} onChange={e => set(p, 'ig_caption', e.target.value)} className={input} style={inputStyle} /></label>
+                  <div className="flex gap-3">
+                    <label className="block text-[11px] text-slate-400">YouTube privacy
+                      <select disabled={!editable} value={val(p, 'yt_privacy', p.yt_privacy || '')} onChange={e => set(p, 'yt_privacy', e.target.value)} className={input} style={inputStyle}>
+                        <option value="">choose…</option><option value="public">public</option><option value="private">private</option><option value="unlisted">unlisted</option>
+                      </select></label>
+                    <label className="block text-[11px] text-slate-400">When (empty = the moment you approve)
+                      <input disabled={!editable} type="datetime-local" value={toLocal(edits[p.id]?.publish_at !== undefined ? (edits[p.id]?.publish_at || null) : p.publish_at)}
+                        onChange={e => set(p, 'publish_at', fromLocal(e.target.value))} className={input} style={inputStyle} /></label>
+                  </div>
+
+                  {editable && (
+                    <div className="flex gap-2 pt-1 items-center">
+                      {confirmId === p.id ? (<>
+                        <span className="text-[12px] text-amber-300">Post to YouTube + Instagram {val(p, 'publish_at', p.publish_at || '') ? 'at the scheduled time' : 'now'}?</span>
+                        <button disabled={busy[p.id]} onClick={() => act(p, 'approve')} className="px-3 py-1.5 rounded-lg text-[12px] font-bold" style={{ background: '#22c55e', color: '#06210f' }}>Yes, go live</button>
+                        <button onClick={() => setConfirmId(null)} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#cbd5e1' }}>Cancel</button>
+                      </>) : (<>
+                        <button disabled={busy[p.id]} onClick={() => setConfirmId(p.id)} className="px-3 py-1.5 rounded-lg text-[12px] font-bold disabled:opacity-40" style={{ background: '#22c55e', color: '#06210f' }}>Approve &amp; publish</button>
+                        {edits[p.id] && <button disabled={busy[p.id]} onClick={() => act(p, 'update')} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#cbd5e1' }}>Save edits</button>}
+                        <button disabled={busy[p.id]} onClick={() => act(p, 'reject')} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#fca5a5' }}>Reject</button>
+                      </>)}
+                    </div>
+                  )}
+                  {['publishing', 'scheduled', 'published', 'failed'].includes(p.status) && p.post_id && (
+                    <button disabled={busy[p.id]} onClick={() => act(p, 'refresh')} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#cbd5e1' }}>Check status</button>
+                  )}
+                  {p.result != null && !editable && (
+                    <details className="text-[11px] text-slate-500"><summary>vidIQ response</summary>
+                      <pre className="whitespace-pre-wrap break-all">{JSON.stringify(p.result, null, 1)}</pre></details>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   Social — Instagram / YouTube comment-reply review queue + audits.
+   Backed by lotus_social.py via /api/social/* (bearer token). LOTUS only
+   drafts; a reply is posted when, and only when, Approve is clicked here.
+   ══════════════════════════════════════════════════════════════════════ */
+interface SocialDraft {
+  id: number; platform: 'instagram' | 'youtube'; media_id: string; media_title: string;
+  comment_id: string; author: string; comment_text: string; comment_ts: string;
+  draft: string | null; status: string; reply_id: string | null; error: string | null;
+}
+interface SocialStatus {
+  mcp: Record<string, { ready: boolean; missing: string[] }>;
+  llm: string;
+  jobs: Record<string, { kind: string; state: string; error?: string;
+    result?: { new_comments?: number; drafted?: number; skipped?: number; platform: string; path: string; report?: string } }>;
+}
+
+function SocialView() {
+  const token = (() => { try { return localStorage.getItem('lotus_token') || ''; } catch { return ''; } })();
+  const auth = { Authorization: `Bearer ${token}` };
+  const [status, setStatus] = useState<SocialStatus | null>(null);
+  const [drafts, setDrafts] = useState<SocialDraft[]>([]);
+  const [filter, setFilter] = useState('pending');
+  const [edits, setEdits] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState<Record<number, boolean>>({});
+  const [err, setErr] = useState('');
+  const [report, setReport] = useState<{ platform: string; path: string; report: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const [s, d] = await Promise.all([
+        fetch('/api/social/status', { headers: auth }),
+        fetch(`/api/social/drafts?status=${filter}`, { headers: auth }),
+      ]);
+      if (s.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
+      const sj: SocialStatus = await s.json();
+      setStatus(sj);
+      setDrafts((await d.json()).drafts || []);
+      for (const [k, j] of Object.entries(sj.jobs || {}))
+        if (k.startsWith('audit:') && j.state === 'done' && j.result?.report)
+          setReport({ platform: j.result.platform, path: j.result.path, report: j.result.report });
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, token]);
+
+  useEffect(() => {
+    const first = setTimeout(load, 0);
+    const t = setInterval(load, 5000);
+    return () => { clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  const start = async (kind: 'fetch' | 'audit', platform: string) => {
+    setErr('');
+    const r = await fetch(`/api/social/${kind}`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform }),
+    });
+    const j = await r.json();
+    if (!r.ok) setErr(j.missing ? `${j.error}: ${j.missing.join('; ')}` : (j.error || `HTTP ${r.status}`));
+    load();
+  };
+
+  const decide = async (d: SocialDraft, action: 'approve' | 'reject') => {
+    setBusy(b => ({ ...b, [d.id]: true })); setErr('');
+    try {
+      const body = action === 'approve' && edits[d.id] !== undefined ? { text: edits[d.id] } : {};
+      const r = await fetch(`/api/social/drafts/${d.id}/${action}`, {
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const j = await r.json();
+      if (!r.ok) setErr(`#${d.id}: ${j.error || r.status}`);
+    } finally { setBusy(b => ({ ...b, [d.id]: false })); load(); }
+  };
+
+  const tone = (p: string) => p === 'instagram' ? '#e1306c' : '#ff0000';
+  const panel = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1100px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <MessageSquareReply size={20} color="#e1306c" />
+          <h2 className="text-xl font-semibold text-white">Social</h2>
+          {status && <span className="text-[11px] text-slate-500 ml-2">brain: {status.llm}</span>}
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          LOTUS drafts replies to new comments. <b className="text-slate-200">Nothing is posted until you click Approve.</b> Edit a
+          draft before approving; drafts with a <code>[PLACEHOLDER]</code> need a fact only you know.
+        </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-5">
+          {(['instagram', 'youtube'] as const).map(p => {
+            const st = status?.mcp?.[p];
+            const job = (k: string) => status?.jobs?.[`${k}:${p}`];
+            const running = (k: string) => job(k)?.state === 'running';
+            return (
+              <div key={p} className="rounded-xl p-4" style={panel}>
+                <div className="flex items-center gap-2 mb-2">
+                  <span className="w-2 h-2 rounded-full" style={{ background: st?.ready ? '#10b981' : '#64748b' }} />
+                  <span className="text-[14px] font-semibold text-white">{p === 'youtube' ? 'YouTube' : 'Instagram'}</span>
+                  <span className="text-[11px] text-slate-500">{st?.ready ? 'connected' : 'not set up'}</span>
+                </div>
+                {st && !st.ready && (
+                  <ul className="text-[11px] text-slate-500 mb-2 list-disc pl-4">
+                    {st.missing.map(m => <li key={m} className="break-all">{m}</li>)}
+                  </ul>
+                )}
+                <div className="flex gap-2 flex-wrap">
+                  <button disabled={!st?.ready || running('fetch')} onClick={() => start('fetch', p)}
+                    className="px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
+                    style={{ background: tone(p), color: '#fff' }}>
+                    {running('fetch') ? 'Drafting…' : 'Draft replies'}
+                  </button>
+                  <button disabled={!st?.ready || running('audit')} onClick={() => start('audit', p)}
+                    className="px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
+                    style={{ background: '#1e293b', color: '#cbd5e1' }}>
+                    {running('audit') ? 'Auditing…' : 'Run audit'}
+                  </button>
+                </div>
+                {(['fetch', 'audit'] as const).map(k => job(k)?.state === 'error' && (
+                  <div key={k} className="text-[11px] mt-2" style={{ color: '#fca5a5' }}>{k}: {job(k)?.error}</div>
+                ))}
+                {job('fetch')?.state === 'done' && job('fetch')?.result && (
+                  <div className="text-[11px] text-slate-500 mt-2">
+                    last run: {job('fetch')?.result?.new_comments ?? 0} new · {job('fetch')?.result?.drafted ?? 0} drafted · {job('fetch')?.result?.skipped ?? 0} skipped
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {err && <div className="rounded-lg px-3 py-2 mb-4 text-[12px]" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{err}</div>}
+
+        <div className="flex items-center gap-2 mb-3">
+          {['pending', 'posted', 'skipped', 'rejected', 'failed', 'all'].map(f => (
+            <button key={f} onClick={() => setFilter(f)}
+              className="px-2.5 py-1 rounded-md text-[11.5px] capitalize"
+              style={{ background: filter === f ? '#e1306c22' : '#0b1020', color: filter === f ? '#f9a8d4' : '#94a3b8',
+                       border: `1px solid ${filter === f ? '#e1306c55' : 'rgba(255,255,255,0.08)'}` }}>
+              {f}
+            </button>
+          ))}
+          <button onClick={load} title="Refresh" className="ml-auto px-2 py-1 rounded-md" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+            <RefreshCw size={13} />
+          </button>
+        </div>
+
+        {drafts.length === 0 && <div className="text-[13px] text-slate-500 py-8 text-center">No {filter === 'all' ? '' : filter} drafts.</div>}
+        <div className="space-y-3">
+          {drafts.map(d => {
+            const text = edits[d.id] ?? d.draft ?? '';
+            const actionable = ['pending', 'failed', 'skipped'].includes(d.status);
+            const hasPlaceholder = /\[[A-Z][A-Z0-9 _/-]{1,40}\]/.test(text);
+            return (
+              <div key={d.id} className="rounded-xl p-4" style={panel}>
+                <div className="flex items-center gap-2 text-[11px] text-slate-500 mb-1">
+                  <span className="font-semibold capitalize" style={{ color: tone(d.platform) }}>{d.platform}</span>
+                  <span className="truncate max-w-[420px]" title={d.media_title}>· {d.media_title || d.media_id}</span>
+                  <span className="ml-auto">#{d.id} · {d.status}</span>
+                </div>
+                <div className="text-[13px] text-slate-200 mb-2">
+                  <span className="text-slate-400">@{d.author}:</span> {d.comment_text}
+                </div>
+                {actionable ? (
+                  <textarea value={text} rows={2}
+                    onChange={e => setEdits(x => ({ ...x, [d.id]: e.target.value }))}
+                    placeholder="Write a reply…"
+                    className="w-full px-3 py-2 rounded-lg text-[13px] text-slate-100 outline-none resize-y"
+                    style={{ background: '#0b1020', border: `1px solid ${hasPlaceholder ? '#f59e0b88' : 'rgba(255,255,255,0.1)'}` }} />
+                ) : (
+                  d.draft && <div className="text-[13px] text-emerald-300/90 pl-3 border-l-2 border-emerald-500/40">{d.draft}</div>
+                )}
+                {d.error && <div className="text-[11px] mt-1" style={{ color: d.status === 'failed' ? '#fca5a5' : '#fbbf24' }}>{d.error}</div>}
+                {actionable && (
+                  <div className="flex gap-2 mt-2">
+                    <button disabled={busy[d.id] || !text.trim() || hasPlaceholder} onClick={() => decide(d, 'approve')}
+                      title={hasPlaceholder ? 'Fill the [PLACEHOLDER] first' : 'Post this reply'}
+                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
+                      style={{ background: '#10b981', color: '#04120c' }}>
+                      <Send size={13} /> {busy[d.id] ? 'Posting…' : 'Approve & post'}
+                    </button>
+                    {d.status !== 'skipped' && (
+                      <button disabled={busy[d.id]} onClick={() => decide(d, 'reject')}
+                        className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] disabled:opacity-40"
+                        style={{ background: '#1e293b', color: '#cbd5e1' }}>
+                        <X size={13} /> Reject
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {report && (
+          <div className="rounded-xl p-4 mt-6" style={panel}>
+            <div className="flex items-center gap-2 mb-2">
+              <FileText size={15} color="#a78bfa" />
+              <span className="text-[14px] font-semibold text-white capitalize">{report.platform} audit</span>
+              <span className="text-[11px] text-slate-500 ml-2 truncate">{report.path}</span>
+              <button onClick={() => setReport(null)} className="ml-auto text-slate-500"><X size={14} /></button>
+            </div>
+            <pre className="text-[12.5px] text-slate-300 whitespace-pre-wrap font-sans">{report.report}</pre>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+interface FlowAsset { name: string; caption?: string; kind: 'image' | 'video'; section: string; size: number; url: string }
+interface FlowJob {
+  running: boolean; url: string; folder: string; dest: string; phase: string;
+  cancelled?: boolean; found_images?: number; found_videos?: number;
+  total: number; saved: number; skipped: number; failed: number;
+  last: string; error: string; started_at: string; finished_at: string;
+}
+
+// ── Ads: video ad creatives from a brief (lotus_ads.py + lotus-ads/ Remotion template) ──
+type AdItem = {
+  name: string; variant: string; format: string; url: string; poster_url: string;
+  placements: string[]; loudness: { lufs: number; true_peak: number };
+  qc: { width: number; height: number; duration: number; size_mb: number; issues: string[] };
+};
+type AdTemplate = {
+  id: string; name: string; bestFor: string; look: string; variants: number; formats: string[];
+  brand: { name: string; primary: string; accent: string };
+  demo: null | { url: string; poster_url: string; review_url: string; count: number };
+};
+type AdBrief = {
+  brief: string; id: string; project: string; brand: string; template: string; variants: string[]; formats: string[];
+  scenes: number; render: null | { rendered: string; lint: string[]; failed: string[]; ads: AdItem[]; review_url: string };
+};
+type AdsJob = {
+  running: boolean; brief: string; phase: string; total: number; rendered: number; current: string;
+  pct: number; last: string; lint: string[]; error: string;
+};
+
+function AdsView() {
+  const [briefs, setBriefs] = useState<AdBrief[]>([]);
+  const [job, setJob] = useState<AdsJob | null>(null);
+  const [sel, setSel] = useState('');
+  const [fmt, setFmt] = useState('all');
+  const [err, setErr] = useState('');
+  const wasRunning = useRef(false);
+  const [templates, setTemplates] = useState<AdTemplate[]>([]);
+  const [useTpl, setUseTpl] = useState<string | null>(null);
+  const [proj, setProj] = useState('');
+  const [brandName, setBrandName] = useState('');
+  // Review pages open in-app: the Electron shell sends target=_blank links to the
+  // system browser, which has no lotus_session cookie, so /projects/ answers 401 there.
+  const [review, setReview] = useState<{ url: string; title: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      fetch('/api/ads/templates').then(r => r.json()).then(j => { if (Array.isArray(j.templates)) setTemplates(j.templates); }).catch(() => {});
+      const r = await fetch('/api/ads/briefs');
+      const j = await r.json();
+      if (Array.isArray(j.briefs)) {
+        setBriefs(j.briefs);
+        setSel(s => s || j.briefs[0]?.brief || '');
+      }
+      if (j.job) setJob(j.job);
+    } catch { /* mother may be restarting */ }
+  }, []);
+
+  useEffect(() => {
+    let stop = false;
+    const first = setTimeout(load, 0);
+    const t = setInterval(async () => {
+      try {
+        const r = await fetch('/api/ads/status');
+        const j: AdsJob = await r.json();
+        if (stop) return;
+        setJob(j);
+        // Reload the briefs (and their renders) when a job finishes.
+        if (wasRunning.current && !j.running) load();
+        wasRunning.current = j.running;
+      } catch { /* non-fatal */ }
+    }, 2000);
+    return () => { stop = true; clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  const render = async (b: AdBrief) => {
+    setErr('');
+    try {
+      const r = await fetch('/api/ads/render', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brief: b.brief }),
+      });
+      const j = await r.json();
+      if (!r.ok) setErr(j.error || `HTTP ${r.status}`);
+      else { setJob(j); wasRunning.current = true; }
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+  };
+
+  const createFromTemplate = async (id: string) => {
+    setErr('');
+    try {
+      const r = await fetch('/api/ads/new', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ template: id, project: proj, brand: brandName }),
+      });
+      const j = await r.json();
+      if (!r.ok) { setErr(j.error || `HTTP ${r.status}`); return; }
+      setUseTpl(null); setBrandName('');
+      setSel(j.brief);
+      await load();
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+  };
+
+  const cur = briefs.find(b => b.brief === sel);
+  const ads = (cur?.render?.ads || []).filter(a => fmt === 'all' || a.format === fmt);
+  // A finished job is 100%; mid-render, count done ads plus the share of the one in progress.
+  const pct = !job || !job.total ? 0 : job.phase === 'done' ? 100
+    : Math.min(99, Math.round(((job.rendered + (job.rendered < job.total ? (job.pct || 0) / 100 : 0)) / job.total) * 100));
+  const box = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1600px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Megaphone size={20} color="#facc15" />
+          <h2 className="text-xl font-semibold text-white">Ads</h2>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          One brief → every hook variant in 9:16, 4:5, 1:1 and 16:9, loudness-normalised to −14 LUFS and checked.
+          Briefs live in <code className="text-slate-300">&lt;project&gt;/Ads/&lt;id&gt;.json</code> and use that project's clips.
+        </p>
+
+        <div className="text-[12px] uppercase tracking-wider text-slate-500 mb-2">Templates</div>
+        <div className="grid gap-3 mb-6" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }}>
+          {templates.map(t => (
+            <div key={t.id} className="rounded-xl overflow-hidden flex flex-col" style={box}>
+              {t.demo ? (
+                <video src={t.demo.url} poster={t.demo.poster_url} muted loop playsInline preload="none"
+                  onMouseEnter={e => { e.currentTarget.play().catch(() => {}); }}
+                  onMouseLeave={e => { e.currentTarget.pause(); }}
+                  className="block w-full bg-black" style={{ aspectRatio: '9 / 12', objectFit: 'cover' }} />
+              ) : (
+                <div className="w-full flex items-center justify-center text-[12px] text-white/70"
+                  style={{ aspectRatio: '9 / 12', background: `linear-gradient(160deg, ${t.brand.primary}, #000)` }}>demo not rendered</div>
+              )}
+              <div className="p-3 flex flex-col gap-1 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="w-3 h-3 rounded-full" style={{ background: t.brand.primary, outline: '1px solid #ffffff33' }} />
+                  <span className="w-3 h-3 rounded-full" style={{ background: t.brand.accent }} />
+                  <span className="text-[14px] font-semibold text-white">{t.name}</span>
+                </div>
+                <div className="text-[12px] text-slate-400">{t.bestFor}</div>
+                <div className="text-[11px] text-slate-500">{t.look}</div>
+                {useTpl === t.id ? (
+                  <div className="mt-2 flex flex-col gap-2">
+                    <input value={brandName} onChange={e => setBrandName(e.target.value)} placeholder="Client brand name"
+                      className="px-2 py-1.5 rounded-md text-[12px] text-white" style={{ background: '#1e293b' }} />
+                    <input value={proj} onChange={e => setProj(e.target.value)} placeholder="LOTUS project folder"
+                      className="px-2 py-1.5 rounded-md text-[12px] text-white" style={{ background: '#1e293b' }} />
+                    <div className="flex gap-2">
+                      <button onClick={() => createFromTemplate(t.id)} disabled={!proj.trim()}
+                        className="flex-1 px-3 py-1.5 rounded-md text-[12px] font-semibold disabled:opacity-40"
+                        style={{ background: '#facc15', color: '#0b1020' }}>Create brief</button>
+                      <button onClick={() => setUseTpl(null)} className="px-3 py-1.5 rounded-md text-[12px] text-slate-300"
+                        style={{ background: '#1e293b' }}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-auto pt-2 flex items-center gap-3">
+                    <button onClick={() => { setUseTpl(t.id); setErr(''); }}
+                      className="px-3 py-1.5 rounded-md text-[12px] font-semibold"
+                      style={{ background: '#facc15', color: '#0b1020' }}>Use template</button>
+                    {t.demo && <button onClick={() => setReview({ url: t.demo!.review_url, title: `${t.name} — demo ads` })}
+                      className="text-[12px] text-amber-300 hover:underline">{t.demo.count} demo ads ↗</button>}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="text-[12px] uppercase tracking-wider text-slate-500 mb-2">Briefs</div>
+        {briefs.length === 0 ? (
+          <div className="rounded-xl p-6 text-[13px] text-slate-400" style={box}>
+            No briefs yet. Add one at <code className="text-slate-300">&lt;projects root&gt;/&lt;project&gt;/Ads/&lt;id&gt;.json</code>
+            {' '}(see <code className="text-slate-300">lotus-ads/README.md</code>).
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-3 mb-5">
+            {briefs.map(b => {
+              const on = b.brief === sel;
+              const running = job?.running && job.brief === b.brief;
+              return (
+                <div key={b.brief} onClick={() => setSel(b.brief)}
+                  className="rounded-xl p-4 cursor-pointer min-w-[280px] flex-1 max-w-[420px]"
+                  style={{ ...box, boxShadow: on ? 'inset 0 0 0 1px #facc1588' : undefined }}>
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-[15px] font-semibold text-white">{b.brand || b.id}</div>
+                      <div className="text-[12px] text-slate-400">{b.project} · {b.scenes} shots · <span className="text-amber-300/80">{templates.find(t => t.id === b.template)?.name || b.template}</span></div>
+                      <div className="text-[12px] text-slate-500 mt-1">
+                        {b.variants.length} hook{b.variants.length === 1 ? '' : 's'} × {b.formats.length} formats = {b.variants.length * b.formats.length} ads
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-1">
+                        {b.render ? `last render ${b.render.rendered.replace('T', ' ')}` : 'not rendered yet'}
+                      </div>
+                    </div>
+                    {running ? (
+                      <button onClick={async (e) => { e.stopPropagation(); await fetch('/api/ads/cancel', { method: 'POST' }); }}
+                        className="px-4 py-2 rounded-lg text-[13px] font-semibold"
+                        style={{ background: '#7f1d1d', color: '#fecaca' }}>Stop</button>
+                    ) : (
+                      <button onClick={(e) => { e.stopPropagation(); render(b); }} disabled={!!job?.running}
+                        className="px-4 py-2 rounded-lg text-[13px] font-semibold disabled:opacity-40"
+                        style={{ background: '#facc15', color: '#0b1020' }}>
+                        {b.render ? 'Re-render' : 'Render'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {err && <div className="mb-4 text-[13px] text-red-300">{err}</div>}
+
+        {job && (job.running || (job.brief === sel && job.phase !== 'idle')) && (
+          <div className="rounded-xl p-4 mb-5" style={box}>
+            <div className="flex justify-between text-[12px] text-slate-300 mb-2">
+              <span>{job.phase === 'done' ? 'Done — ads ready' : job.phase}{job.running && job.current ? ` · ${job.current}` : ''}</span>
+              <span>{job.rendered}/{job.total || '?'} ads · {pct}%</span>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: '#1e293b' }}>
+              <div className="h-full transition-all" style={{ width: `${pct}%`, background: '#facc15' }} />
+            </div>
+            {job.error && <div className="mt-2 text-[12px] text-red-300">{job.error}</div>}
+            {job.running && job.last && <div className="mt-2 text-[11px] text-slate-500 truncate">{job.last}</div>}
+          </div>
+        )}
+
+        {cur?.render && (
+          <>
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              {['all', ...cur.formats].map(f => (
+                <button key={f} onClick={() => setFmt(f)}
+                  className="px-3 py-1 rounded-full text-[12px]"
+                  style={{ background: fmt === f ? '#facc15' : '#1e293b', color: fmt === f ? '#0b1020' : '#cbd5e1' }}>
+                  {f === 'all' ? 'All' : f.replace('x', ':')}
+                </button>
+              ))}
+              <button onClick={() => setReview({ url: cur.render!.review_url, title: `${cur.brand || cur.id} — review` })}
+                className="ml-auto text-[12px] text-amber-300 hover:underline">Open review page ↗</button>
+            </div>
+            {(cur.render.lint.length > 0 || cur.render.failed.length > 0) && (
+              <div className="rounded-xl p-3 mb-4 text-[12px] text-amber-200" style={box}>
+                {cur.render.lint.map((l, i) => <div key={i}>⚠ {l}</div>)}
+                {cur.render.failed.map((f, i) => <div key={`f${i}`} className="text-red-300">✕ {f} failed to render</div>)}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-5 items-start">
+              {ads.map(a => {
+                const w = a.format === '16x9' ? 480 : a.format === '1x1' ? 300 : a.format === '4x5' ? 288 : 236;
+                const bad = a.qc.issues.length > 0 || Math.abs(a.loudness.lufs + 14) > 1;
+                return (
+                  <figure key={a.name} className="rounded-xl p-2.5 m-0" style={box}>
+                    <video src={a.url} poster={a.poster_url} controls preload="none" playsInline
+                      className="block rounded-lg bg-black" style={{ width: w }} />
+                    <figcaption className="mt-2 text-[12px] text-slate-400" style={{ width: w }}>
+                      <div className="text-slate-200"><b>{a.variant}</b> · {a.format.replace('x', ':')}</div>
+                      <div>{a.qc.width}×{a.qc.height} · {a.qc.duration}s · {a.loudness.lufs.toFixed(1)} LUFS · {a.qc.size_mb} MB</div>
+                      <div className="text-emerald-400/80">{a.placements.join(' · ')}</div>
+                      {bad && <div className="text-red-300">{a.qc.issues.join('; ') || 'loudness off target'}</div>}
+                    </figcaption>
+                  </figure>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+      {review && (
+        <div className="fixed inset-0 z-50 flex flex-col" style={{ background: 'rgba(3,6,14,.92)' }}
+          onClick={() => setReview(null)}>
+          <div className="flex items-center gap-3 px-5 py-3" onClick={e => e.stopPropagation()}>
+            <span className="text-[14px] font-semibold text-white">{review.title}</span>
+            <button onClick={() => setReview(null)} className="ml-auto px-3 py-1.5 rounded-md text-[12px] font-semibold"
+              style={{ background: '#facc15', color: '#0b1020' }}>Close</button>
+          </div>
+          <iframe src={review.url} title={review.title} className="flex-1 mx-5 mb-5 rounded-xl bg-white"
+            onClick={e => e.stopPropagation()} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FlowBackfillView() {
+  const [url, setUrl] = useState('');
+  const [dest, setDest] = useState('');
+  const [job, setJob] = useState<FlowJob | null>(null);
+  const [assets, setAssets] = useState<FlowAsset[]>([]);
+  const [folder, setFolder] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [filter, setFilter] = useState<'all' | 'image' | 'video'>('all');
+  const [zoom, setZoom] = useState(240);
+  const [lightbox, setLightbox] = useState<FlowAsset | null>(null);
+  const didInitialLoad = useRef(false);
+  const [folders, setFolders] = useState<{folder: string; images: number; videos: number}[]>([]);
+
+  const loadFolders = useCallback(async () => {
+    try {
+      const r = await fetch('/api/flow/folders');
+      const j = await r.json();
+      if (Array.isArray(j.folders)) setFolders(j.folders);
+    } catch { /* non-fatal */ }
+  }, []);
+
+  const loadAssets = useCallback(async (f?: string) => {
+    try {
+      const q = f || folder;
+      const r = await fetch(`/api/flow/assets${q ? `?folder=${encodeURIComponent(q)}` : ''}`);
+      const j = await r.json();
+      if (j.assets) { setAssets(j.assets); if (j.folder) setFolder(j.folder); }
+    } catch { /* non-fatal — the grid just stays as-is */ }
+  }, [folder]);
+
+  // Poll job status while a run is live; refresh the grid as files land.
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      try {
+        const r = await fetch('/api/flow/status');
+        const j: FlowJob = await r.json();
+        if (stop) return;
+        setJob(j);
+        if (j.folder && j.folder !== folder) setFolder(j.folder);
+        // Always load on the first tick: with no live job the server falls
+        // back to the most recent backfill folder, so opening this tab cold
+        // still shows the last run's grid instead of an empty panel.
+        if (j.running || j.phase === 'done' || !didInitialLoad.current) {
+          const first = !didInitialLoad.current;
+          didInitialLoad.current = true;
+          await loadAssets(j.folder || undefined);
+          if (first || j.phase === 'done') await loadFolders();
+        }
+      } catch { /* mother may be restarting */ }
+    };
+    tick();
+    const t = setInterval(tick, 3000);
+    return () => { stop = true; clearInterval(t); };
+  }, [folder, loadAssets, loadFolders]);
+
+  const start = async () => {
+    setErr(''); setBusy(true);
+    try {
+      const r = await fetch('/api/flow/backfill', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: url.trim(), dest: dest.trim() || undefined }),
+      });
+      const j = await r.json();
+      if (!r.ok) setErr(j.error || `HTTP ${r.status}`);
+      else setJob(j);
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+
+  const shown = assets.filter(a => filter === 'all' ? true : a.kind === filter);
+  const nImg = assets.filter(a => a.kind === 'image').length;
+  const nVid = assets.filter(a => a.kind === 'video').length;
+  const pct = job && job.total ? Math.min(100, Math.round(((job.saved + job.skipped) / job.total) * 100)) : 0;
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden">
+      {/* Header + controls stay put; only the grid scrolls. The root must be
+          h-full, not flex-1 — <main> here is `relative`, not a flex parent,
+          so flex-1 leaves the panel unconstrained and nothing scrolls. */}
+      <div className="shrink-0 px-6 pt-6 pb-2 overflow-y-auto" style={{ maxHeight: '62%' }}>
+      <div className="max-w-[1600px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Download size={20} color="#22d3ee" />
+          <h2 className="text-xl font-semibold text-white">Flow Backfill</h2>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          Paste a Google Flow project URL. Every still downloads at <b className="text-slate-200">4K upscaled</b>,
+          every clip at <b className="text-slate-200">1080p upscaled</b>. Video 4K is skipped on purpose — Flow charges
+          50 credits per clip for it.
+        </p>
+
+        {/* Controls */}
+        <div className="rounded-xl p-4 mb-5" style={{ background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' }}>
+          <div className="flex flex-wrap gap-3 items-end">
+            <div className="flex-1 min-w-[320px]">
+              <label className="block text-[11px] uppercase tracking-wide text-slate-500 mb-1">Flow project URL</label>
+              <input value={url} onChange={e => setUrl(e.target.value)}
+                placeholder="https://flow.google.com/u/1/project/…"
+                className="w-full px-3 py-2 rounded-lg text-[13px] text-slate-100 outline-none"
+                style={{ background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' }} />
+            </div>
+            <div className="w-[220px]">
+              <label className="block text-[11px] uppercase tracking-wide text-slate-500 mb-1">Folder (optional)</label>
+              <input value={dest} onChange={e => setDest(e.target.value)}
+                placeholder="auto from Flow title"
+                className="w-full px-3 py-2 rounded-lg text-[13px] text-slate-100 outline-none"
+                style={{ background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' }} />
+            </div>
+            {job?.running ? (
+              <button onClick={async () => { await fetch('/api/flow/cancel', { method: 'POST' }); }}
+                className="px-5 py-2 rounded-lg text-[13px] font-semibold"
+                style={{ background: '#7f1d1d', color: '#fecaca' }}>
+                Stop
+              </button>
+            ) : (
+              <button onClick={start} disabled={busy || !url.trim()}
+                className="px-5 py-2 rounded-lg text-[13px] font-semibold transition-all disabled:opacity-40"
+                style={{ background: '#f97316', color: '#0b1020' }}>
+                {busy ? 'Starting…' : 'Download All'}
+              </button>
+            )}
+            <button onClick={() => { loadAssets(); loadFolders(); }} title="Refresh"
+              className="px-3 py-2 rounded-lg" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+              <RefreshCw size={15} />
+            </button>
+          </div>
+          {/* Switch between the results of previously-backfilled projects
+              without starting a new run. */}
+          {folders.length > 0 && (
+            <div className="flex items-center gap-2 mt-3 flex-wrap">
+              <FolderOpen size={13} color="#64748b" />
+              <span className="text-[11px] text-slate-500 mr-1">Downloaded projects:</span>
+              {folders.map(f => (
+                <button key={f.folder} onClick={() => { setFolder(f.folder); loadAssets(f.folder); }}
+                  className="px-2.5 py-1 rounded-md text-[11.5px] transition-colors"
+                  style={{
+                    background: folder === f.folder ? '#22d3ee22' : '#0b1020',
+                    color: folder === f.folder ? '#22d3ee' : '#94a3b8',
+                    border: `1px solid ${folder === f.folder ? '#22d3ee55' : 'rgba(255,255,255,0.08)'}`,
+                  }}>
+                  {f.folder} <span className="opacity-60">{f.images + f.videos}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {err && <div className="mt-3 text-[12px] text-rose-400">{err}</div>}
+        </div>
+
+        {/* Progress */}
+        {job && (job.running || job.phase === 'done' || job.phase === 'error') && (
+          <div className="rounded-xl p-4 mb-5" style={{ background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' }}>
+            <div className="flex items-center justify-between mb-2">
+              <div className="text-[13px] text-slate-200">
+                <span className="uppercase text-[11px] tracking-wide px-2 py-0.5 rounded mr-2"
+                  style={{
+                    background: job.phase === 'error' ? '#7f1d1d' : job.phase === 'done' ? '#14532d'
+                      : job.phase === 'cancelled' ? '#78350f' : '#1e3a5f',
+                    color: job.phase === 'error' ? '#fca5a5' : job.phase === 'done' ? '#86efac'
+                      : job.phase === 'cancelled' ? '#fcd34d' : '#93c5fd',
+                  }}>{job.phase}</span>
+                {job.folder && <span className="text-slate-400">{job.folder}</span>}
+              </div>
+              <div className="text-[12px] text-slate-400 tabular-nums">
+                {job.phase === 'enumerating' || job.phase === 'scanning clips'
+                  ? `found ${job.found_images || 0} images · ${job.found_videos || 0} clips`
+                  : <>{job.saved} saved · {job.skipped} skipped · {job.failed} failed
+                      {job.total ? ` · of ${job.total}` : ''}</>}
+              </div>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: '#1e293b' }}>
+              {job.phase === 'enumerating' || job.phase === 'scanning clips' ? (
+                <motion.div className="h-full rounded-full"
+                  style={{ width: '30%', background: '#22d3ee' }}
+                  animate={{ x: ['-100%', '340%'] }}
+                  transition={{ repeat: Infinity, duration: 1.6, ease: 'linear' }} />
+              ) : (
+                <div className="h-full rounded-full transition-all"
+                  style={{ width: `${pct}%`, background: job.phase === 'error' ? '#ef4444' : '#22d3ee' }} />
+              )}
+            </div>
+            {job.last && <div className="mt-2 text-[11px] text-slate-500 truncate font-mono">{job.last}</div>}
+            {job.error && <div className="mt-2 text-[12px] text-rose-400">{job.error}</div>}
+          </div>
+        )}
+
+        {/* Grid toolbar */}
+        {assets.length > 0 && (
+          <div className="flex items-center gap-3 mb-3">
+            <div className="flex rounded-lg overflow-hidden" style={{ border: '1px solid rgba(255,255,255,0.1)' }}>
+              {(['all', 'image', 'video'] as const).map(k => (
+                <button key={k} onClick={() => setFilter(k)}
+                  className="px-3 py-1.5 text-[12px] font-medium transition-colors"
+                  style={{ background: filter === k ? '#22d3ee22' : 'transparent', color: filter === k ? '#22d3ee' : '#94a3b8' }}>
+                  {k === 'all' ? `All ${assets.length}` : k === 'image' ? `Images ${nImg}` : `Videos ${nVid}`}
+                </button>
+              ))}
+            </div>
+            <div className="flex-1" />
+            <span className="text-[11px] text-slate-500">Tile size</span>
+            <input type="range" min={140} max={420} step={20} value={zoom}
+              onChange={e => setZoom(Number(e.target.value))} className="w-[140px]" />
+          </div>
+        )}
+
+      </div>
+      </div>
+
+      {/* Scrolling grid region */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-6">
+        <div className="max-w-[1600px] mx-auto">
+        {shown.length === 0 ? (
+          <div className="rounded-xl p-10 text-center text-slate-500 text-[13px]"
+            style={{ background: '#0f1629', border: '1px dashed rgba(255,255,255,0.1)' }}>
+            {job?.running
+              ? (job.phase === 'enumerating' || job.phase === 'scanning clips'
+                  ? `Scanning the Flow project… found ${job.found_images || 0} images, ${job.found_videos || 0} clips. Downloads start as soon as the scan finishes.`
+                  : 'Downloading… tiles appear here as files land.')
+              : 'No media yet. Paste a Flow project URL above and hit Download All.'}
+          </div>
+        ) : (
+          <div className="grid gap-3 pb-8"
+            style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${zoom}px, 1fr))` }}>
+            {shown.map(a => (
+              <div key={a.url} onClick={() => setLightbox(a)}
+                className="rounded-xl overflow-hidden cursor-pointer group transition-all"
+                style={{ background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' }}>
+                <div className="relative w-full" style={{ aspectRatio: '16 / 9', background: '#0b1020' }}>
+                  {a.kind === 'image' ? (
+                    <img src={a.url} alt={a.name} loading="lazy"
+                      className="w-full h-full object-cover transition-transform group-hover:scale-[1.03]" />
+                  ) : (
+                    <video src={a.url} preload="metadata" muted playsInline
+                      className="w-full h-full object-cover"
+                      onMouseEnter={e => { (e.currentTarget as HTMLVideoElement).play().catch(() => {}); }}
+                      onMouseLeave={e => { const v = e.currentTarget as HTMLVideoElement; v.pause(); v.currentTime = 0; }} />
+                  )}
+                  <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase"
+                    style={{ background: a.kind === 'video' ? '#7c2d12cc' : '#0f766ecc', color: '#fff' }}>
+                    {a.kind === 'video' ? '1080p' : '4K'}
+                  </span>
+                </div>
+                <div className="px-2.5 py-2">
+                  <div className="text-[11.5px] text-slate-200 truncate font-medium" title={a.caption || a.name}>
+                    {a.name.replace(/\.[a-z0-9]+$/i, '')}
+                  </div>
+                  {a.caption && (
+                    <div className="text-[10.5px] text-slate-400 truncate" title={a.caption}>{a.caption}</div>
+                  )}
+                  <div className="text-[10px] text-slate-500 tabular-nums">
+                    {(a.size / 1048576).toFixed(1)} MB{a.section ? ` · ${a.section}` : ''}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        </div>
+      </div>
+
+        {/* Lightbox — full element, for matching against Flow side by side */}
+        {lightbox && (
+          <div onClick={() => setLightbox(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center p-8"
+            style={{ background: 'rgba(3,7,18,0.92)' }}>
+            <button className="absolute top-5 right-6 text-slate-300 hover:text-white" onClick={() => setLightbox(null)}>
+              <X size={22} />
+            </button>
+            <div onClick={e => e.stopPropagation()} className="max-w-[92vw] max-h-[88vh] flex flex-col items-center gap-3">
+              {lightbox.kind === 'image'
+                ? <img src={lightbox.url} alt={lightbox.name} className="max-w-full max-h-[80vh] object-contain rounded-lg" />
+                : <video src={lightbox.url} controls autoPlay className="max-w-full max-h-[80vh] rounded-lg" />}
+              <div className="text-center">
+                <div className="text-[13px] text-slate-200">{lightbox.name.replace(/\.[a-z0-9]+$/i, '')}</div>
+                {lightbox.caption && <div className="text-[12px] text-slate-400 mt-0.5">{lightbox.caption}</div>}
+              </div>
+            </div>
+          </div>
+        )}
+    </div>
+  );
+}
+
+
 export default function App() {
   const [token] = useState(() => {
     const q = new URLSearchParams(location.search).get('token');
     if (q) { localStorage.setItem('lotus_token', q); return q; }
     return localStorage.getItem('lotus_token') || prompt('LOTUS auth token:') || '';
   });
+  // /api, /projects and /recordings need the token; the server answers this
+  // with an HttpOnly session cookie so <img>/<video> and plain fetches work.
+  useEffect(() => {
+    if (token) fetch('/api/session', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+  }, [token]);
   const { pipeline, toast, connected, send, directAction, activity, news, claude, analysis,
           postReview, improvement, imageGen, voiceState, lastReply,
           geminiStatus, geminiTest, setGeminiTest,
@@ -6862,7 +7654,7 @@ export default function App() {
   const [input, setInput] = useState('');
   const [config, setConfig] = useState<LotusConfig | null>(null);
   const [configErr, setConfigErr] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'main' | 'actions' | 'pipeline' | 'pipelines' | 'queue' | 'gallery' | 'recordings' | 'social'>('main');
+  const [activeTab, setActiveTab] = useState<'main' | 'actions' | 'pipeline' | 'pipelines' | 'queue' | 'gallery' | 'recordings' | 'flow' | 'social' | 'ads' | 'publish'>('main');
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [recorder, setRecorder] = useState<{active: boolean; elapsed_s: number; file: string | null}>(
     { active: false, elapsed_s: 0, file: null });
@@ -7320,9 +8112,12 @@ export default function App() {
             { key: 'pipelines',  label: 'All Pipelines', Icon: Grid3X3, tone: '#10b981' },
             { key: 'queue',      label: 'Queue',      Icon: ListChecks, tone: '#a78bfa' },
             { key: 'gallery',    label: 'Gallery',    Icon: Library,  tone: '#a855f7' },
+            { key: 'flow',       label: 'Flow Backfill', Icon: Download, tone: '#22d3ee' },
+            { key: 'publish',    label: 'Publish',    Icon: Send,     tone: '#22c55e' },
             { key: 'social',     label: 'Social',     Icon: MessageSquareReply, tone: '#e1306c' },
+            { key: 'ads',        label: 'Ads',        Icon: Megaphone, tone: '#facc15' },
             { key: 'recordings', label: 'Recordings', Icon: Mic,      tone: '#ef4444' },
-          ] as { key: 'main'|'actions'|'pipeline'|'pipelines'|'queue'|'gallery'|'recordings'|'social'; label: string; Icon: any; tone: string }[]).map((t) => {
+          ] as { key: 'main'|'actions'|'pipeline'|'pipelines'|'queue'|'gallery'|'recordings'|'flow'|'social'|'ads'|'publish'; label: string; Icon: any; tone: string }[]).map((t) => {
             const isActive = activeTab === t.key;
             return (
               <button key={t.key}
@@ -7488,8 +8283,14 @@ export default function App() {
             <QueueView />
           ) : activeTab === 'gallery' ? (
             <GalleryTab />
+          ) : activeTab === 'flow' ? (
+            <FlowBackfillView />
+          ) : activeTab === 'publish' ? (
+            <PublishView />
           ) : activeTab === 'social' ? (
             <SocialView />
+          ) : activeTab === 'ads' ? (
+            <AdsView />
           ) : activeTab === 'recordings' ? (
             <RecordingsTab recorder={recorder}
               onStart={() => directAction('rec_start')}

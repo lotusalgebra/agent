@@ -105,6 +105,27 @@ def _code_block_title_looks_prompty(title: str) -> bool:
     return bool(_CODEBLOCK_PROMPT_TITLE_RE.search(title or ""))
 
 
+def _unwrap_json_prompt(text: str) -> Optional[str]:
+    """Return the `"prompt"` value of the first JSON object in `text`, else None.
+
+    JSON-block packs (`### SLIDE N` → `**Headline:**` → `> body` → a ```json
+    block with slide/role/overlay/prompt keys) put the image prompt in one
+    field. Without this the whole section — headline, body copy and the raw
+    JSON metadata — was sent to the image model as the prompt.
+    """
+    decoder = json.JSONDecoder()
+    for m in re.finditer(r"\{", text or ""):
+        try:
+            obj, _ = decoder.raw_decode(text, m.start())
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            p = obj.get("prompt")
+            if isinstance(p, str) and len(p.strip()) > 30:
+                return p.strip()
+    return None
+
+
 # ── Cinematic storyboard kinds (see CINEMATIC_FORMAT.md) ──────────────────
 #
 # A cinematic pack carries three kinds of block under PROMPT-bearing
@@ -183,6 +204,11 @@ def _split_story_section(cand: dict) -> list:
     "8:00 AM IST — Title BG: ... Text: ..."), split each into its own
     candidate. Pre-filters on title containing "story" so spec lists with
     coincidental timestamps don't get sliced up."""
+    # A JSON-pack prompt we already unwrapped is one whole image prompt.
+    # Its own copy may quote times ("8:30 PM IST"), which would otherwise
+    # split a perfectly good prompt into fragments.
+    if cand.get("json_prompt"):
+        return [cand]
     title_path = (cand.get("title") or "")
     if "story" not in title_path.lower():
         return [cand]
@@ -352,6 +378,20 @@ def extract_candidates(md_text: str, include_motion: bool = False) -> list:
                 "text": segment,
                 "source": "label",
             })
+
+    # JSON-block packs: keep only the "prompt" field. This MUST run before
+    # the story split below. The split cuts at every `HH:MM AM/PM TZ` match,
+    # and a JSON prompt that quotes a time in its own copy (e.g. `EMPHASIS:
+    # one term in warm amber gold — \"8:30 PM IST\"`) gets sliced mid-string.
+    # The object then no longer parses, _unwrap_json_prompt silently returns
+    # None, and the raw truncated JSON reaches the image model as the prompt.
+    # `json_prompt` marks what we recovered so the splitter leaves it intact —
+    # the unwrapped text still contains those same time strings.
+    for c in candidates:
+        inner = _unwrap_json_prompt(c.get("text") or "")
+        if inner:
+            c["text"] = inner
+            c["json_prompt"] = True
 
     # A19 — Story-sequence split. Some files (carousel + day-content
     # packs) embed individual stories inside a single STORY SEQUENCE

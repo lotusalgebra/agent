@@ -15,12 +15,14 @@ Responsibilities:
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
 import os
+import re
 import secrets
 import threading
 from datetime import datetime
-from http.server import HTTPServer, SimpleHTTPRequestHandler
+from http.server import HTTPServer, SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -34,6 +36,129 @@ except ImportError:
 
 
 PROJECTS_ROOT = os.path.expanduser("~/LotusAgent/Projects")
+
+
+# ── Flow backfill job (see flow_backfill.py) ────────────────────────────────
+# One at a time, deliberately: the backfill drives the single CDP Chrome, so
+# two concurrent jobs would fight over the same browser. `_FLOW_JOB` is the
+# whole state machine — the dashboard polls /api/flow/status for progress.
+_FLOW_JOB = {
+    "running": False,
+    "url": "",
+    "folder": "",
+    "dest": "",
+    "phase": "idle",      # idle | enumerating | downloading | done | error
+    "total": 0,
+    "saved": 0,
+    "skipped": 0,
+    "failed": 0,
+    "last": "",
+    "error": "",
+    "started_at": "",
+    "finished_at": "",
+    "cancel": False,
+    "cancelled": False,
+    "found_images": 0,
+    "found_videos": 0,
+}
+_FLOW_JOB_LOCK = threading.Lock()
+
+
+def _flow_job_start(url: str, dest: Optional[str] = None,
+                    only: Optional[str] = None) -> dict:
+    """Kick off a flow_backfill run on a daemon thread. Returns the job dict.
+
+    Progress is reported by tailing flow_backfill's own stdout — it already
+    prints one structured line per asset, so a progress callback would only
+    duplicate it. The thread rewrites _FLOW_JOB as those lines arrive.
+    """
+    import io, re as _re, contextlib, sys as _sys
+
+    # Grab the REAL stdout before anything redirects it. _Tap.write()
+    # echoes each line so the mother's own log keeps working — and if it
+    # echoed via print()/sys.stdout it would re-enter itself, because that
+    # is exactly what redirect_stdout has pointed at the tap. That
+    # recursion is not theoretical: it raised RecursionError one second
+    # into the first real job and downloaded nothing.
+    _real_stdout = _sys.stdout
+    with _FLOW_JOB_LOCK:
+        if _FLOW_JOB["running"]:
+            return dict(_FLOW_JOB, error="a backfill is already running")
+        _FLOW_JOB.update({
+            "running": True, "url": url, "folder": "", "dest": "",
+            "phase": "enumerating", "total": 0, "saved": 0, "skipped": 0,
+            "failed": 0, "last": "", "error": "",
+            "cancel": False, "cancelled": False,
+            "found_images": 0, "found_videos": 0,
+            "started_at": datetime.now().isoformat(timespec="seconds"),
+            "finished_at": "",
+        })
+
+    class _Tap(io.TextIOBase):
+        """Parse flow_backfill's log lines into job state as they're written."""
+        def write(self, text):
+            for line in str(text).splitlines():
+                if not line.strip():
+                    continue
+                try:                          # echo to the mother's own log
+                    _real_stdout.write(line + "\n")
+                    _real_stdout.flush()
+                except Exception:
+                    pass                      # dead pipe — keep going
+                _FLOW_JOB["last"] = line
+                # Live discovery counts — without these the panel sits at
+                # 0/0 for the whole census and looks hung.
+                m = _re.search(r"…(\d+) image\(s\) so far", line)
+                if m:
+                    _FLOW_JOB["found_images"] = int(m.group(1))
+                m = _re.search(r"…(\d+) video\(s\) (?:so far|found)", line)
+                if m:
+                    _FLOW_JOB["found_videos"] = int(m.group(1))
+                m = _re.search(r"(\d+) image\(s\) found — starting downloads", line)
+                if m:
+                    _FLOW_JOB["found_images"] = int(m.group(1))
+                    _FLOW_JOB["total"] = int(m.group(1))
+                    _FLOW_JOB["phase"] = "downloading"
+                if "scanning for clips" in line:
+                    _FLOW_JOB["phase"] = "scanning clips"
+                m = _re.search(r"\[vid (\d+)/(\d+)\]", line)
+                if m:
+                    _FLOW_JOB["phase"] = "downloading"
+                    _FLOW_JOB["total"] = (_FLOW_JOB.get("found_images") or 0) + int(m.group(2))
+                if line.startswith("[flow-backfill] destination: "):
+                    d = line.split("destination: ", 1)[1].strip()
+                    _FLOW_JOB["dest"] = d
+                    _FLOW_JOB["folder"] = os.path.basename(d)
+                if "saved →" in line:
+                    _FLOW_JOB["saved"] += 1
+                    _FLOW_JOB["phase"] = "downloading"
+                elif "— skip" in line:
+                    _FLOW_JOB["skipped"] += 1
+                elif "download failed" in line or "no detail view" in line:
+                    _FLOW_JOB["failed"] += 1
+            return len(str(text))
+
+    def _worker():
+        try:
+            import flow_backfill
+            tap = _Tap()
+            with contextlib.redirect_stdout(tap):
+                flow_backfill.backfill(
+                    url, dest=dest, only=only, verbose=True,
+                    should_cancel=lambda: bool(_FLOW_JOB.get("cancel")))
+            _FLOW_JOB["phase"] = "cancelled" if _FLOW_JOB.get("cancel") else "done"
+            _FLOW_JOB["cancelled"] = bool(_FLOW_JOB.get("cancel"))
+        except Exception as e:
+            _FLOW_JOB["phase"] = "error"
+            _FLOW_JOB["error"] = f"{type(e).__name__}: {e}"
+            print(f"[flow-job] FAILED: {e}", flush=True)
+        finally:
+            _FLOW_JOB["running"] = False
+            _FLOW_JOB["finished_at"] = datetime.now().isoformat(timespec="seconds")
+
+    threading.Thread(target=_worker, daemon=True,
+                     name="flow-backfill").start()
+    return dict(_FLOW_JOB)
 TOKEN_PATH = Path(os.path.expanduser("~/.lotus_auth/token.txt"))
 
 
@@ -118,8 +243,9 @@ class DashboardServer:
         print(f"  📊 Dashboard: http://localhost:{self.http_port}/dashboard.html")
         print(f"  🔌 WebSocket: ws://localhost:{self.ws_port}")
         if self.require_token:
-            print(f"  🔑 Auth token (give this to clients): {self.token}")
-            print(f"     Stored at: {TOKEN_PATH}\n")
+            # Never print the token itself — ~/.lotus_run.log is world-readable
+            # and gets rotated into copies that keep it forever.
+            print(f"  🔑 Auth token for clients: stored at {TOKEN_PATH}\n")
         else:
             print()
 
@@ -153,7 +279,8 @@ class DashboardServer:
                 try:
                     first = await asyncio.wait_for(websocket.recv(), timeout=10)
                     data = json.loads(first)
-                    if data.get("type") == "auth" and data.get("token") == self.token:
+                    if data.get("type") == "auth" and hmac.compare_digest(
+                            str(data.get("token") or ""), self.token):
                         authed = True
                         await websocket.send(json.dumps({
                             "type": "auth_ok",
@@ -253,19 +380,91 @@ class DashboardServer:
             def __init__(self, *args, **kwargs):
                 super().__init__(*args, directory=dashboard_dir, **kwargs)
 
+            # ── Auth + CORS ──────────────────────────────────────────────
+            # The HTTP server listens on every interface, so /api, /projects
+            # and /recordings need the same token as the WebSocket. Clients
+            # present it as "Authorization: Bearer <token>" or via the
+            # lotus_session cookie, which is set whenever a request carries a
+            # valid token (Electron opens /?token=…; the UI also POSTs
+            # /api/session). <img>/<video> can't send headers, hence the
+            # cookie; SameSite=Strict keeps other websites from riding it.
+            _GATED = ("/api/", "/projects/", "/recordings/")
+            _COOKIE = "lotus_session"
+            _ALLOWED_ORIGINS = {
+                f"http://localhost:{dashboard_self.http_port}",
+                f"http://127.0.0.1:{dashboard_self.http_port}",
+                "http://localhost:5173", "http://127.0.0.1:5173",
+            }
+
+            def _token_eq(self, got: str) -> bool:
+                want = dashboard_self.token or ""
+                return bool(want) and hmac.compare_digest(got or "", want)
+
+            def _presented_token(self) -> str:
+                """A valid token from header or ?token= (not the cookie)."""
+                h = self.headers.get("Authorization", "")
+                if h.startswith("Bearer ") and self._token_eq(h[7:].strip()):
+                    return h[7:].strip()
+                q = self.path.split("?", 1)[1] if "?" in self.path else ""
+                from urllib.parse import parse_qs
+                for t in parse_qs(q).get("token", []):
+                    if self._token_eq(t):
+                        return t
+                return ""
+
+            def _cookie_token(self) -> str:
+                from http.cookies import SimpleCookie
+                try:
+                    c = SimpleCookie(self.headers.get("Cookie", ""))
+                except Exception:
+                    return ""
+                m = c.get(self._COOKIE)
+                return m.value if m else ""
+
+            def _auth_ok(self) -> bool:
+                if not dashboard_self.require_token:
+                    return True
+                if not self.path.split("?", 1)[0].startswith(self._GATED):
+                    return True
+                return bool(self._presented_token()) or \
+                    self._token_eq(self._cookie_token())
+
+            def _deny(self) -> None:
+                body = b'{"error": "unauthorized"}'
+                self.send_response(401)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_HEAD(self):
+                if not self._auth_ok():
+                    return self._deny()
+                return super().do_HEAD()
+
+            @staticmethod
+            def _contained(root: str, rel: str) -> str:
+                # normpath keeps leading "..", so "/recordings/../token.txt"
+                # used to escape the mount and serve any file under ~.
+                # Resolve symlinks too, then refuse anything outside root —
+                # the sentinel never exists, so the caller 404s.
+                root = os.path.realpath(root)
+                p = os.path.realpath(os.path.join(root, rel.lstrip("/")))
+                if os.path.commonpath([p, root]) != root:
+                    return os.path.join(root, ".lotus-path-refused")
+                return p
+
             def translate_path(self, path: str) -> str:
                 if path.startswith("/projects/"):
                     rel = path[len("/projects/"):]
                     if "?" in rel:
                         rel = rel.split("?", 1)[0]
-                    rel = os.path.normpath(rel).lstrip("/")
-                    return os.path.join(_live_projects_root(), rel)
+                    return self._contained(_live_projects_root(), rel)
                 # /recordings/<name>.wav → ~/.lotus_auth/recordings/<name>.wav
                 if path.startswith("/recordings/"):
                     rel = path[len("/recordings/"):]
                     if "?" in rel: rel = rel.split("?", 1)[0]
-                    rel = os.path.normpath(rel).lstrip("/")
-                    return os.path.join(
+                    return self._contained(
                         os.path.expanduser("~/.lotus_auth/recordings"), rel)
                 return super().translate_path(path)
 
@@ -299,7 +498,6 @@ class DashboardServer:
                 self.send_header("Accept-Ranges", "bytes")
                 self.send_header("Content-Length", str(length))
                 self.send_header("Cache-Control", "no-store")
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
                 if self.command == "HEAD":
                     return True
@@ -316,15 +514,29 @@ class DashboardServer:
 
             def do_OPTIONS(self):
                 self.send_response(204)
-                self.send_header("Access-Control-Allow-Origin", "*")
                 self.send_header("Access-Control-Allow-Methods", "GET,POST,OPTIONS")
-                self.send_header("Access-Control-Allow-Headers", "*")
+                self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type")
                 self.end_headers()
 
             def do_POST(self):
+                if not self._auth_ok():
+                    return self._deny()
+                if self.path.split("?", 1)[0] == "/api/session":
+                    # Valid token → end_headers sets the session cookie.
+                    self.send_response(204)
+                    self.end_headers()
+                    return
                 # Instagram/YouTube comment drafts + audits (lotus_social).
                 import lotus_social as _social
                 if _social.handle_http(self, "POST"):
+                    return
+                # Video ad renders (lotus_ads / lotus-ads Remotion template).
+                import lotus_ads_api as _ads
+                if _ads.handle_http(self, "POST"):
+                    return
+                # Publish queue: Shorts -> YouTube + Instagram via vidIQ (lotus_publish).
+                import lotus_publish as _publish
+                if _publish.handle_http(self, "POST"):
                     return
                 # Reveal an already-saved frame in the OS file manager (Finder
                 # on macOS). The frame is rendered straight to the project
@@ -348,7 +560,6 @@ class DashboardServer:
                             body = json.dumps(obj).encode()
                             self.send_response(code)
                             self.send_header("Content-Type", "application/json")
-                            self.send_header("Access-Control-Allow-Origin", "*")
                             self.send_header("Content-Length", str(len(body)))
                             self.end_headers()
                             self.wfile.write(body)
@@ -373,7 +584,6 @@ class DashboardServer:
                         body = json.dumps({"error": str(e)}).encode()
                         self.send_response(500)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -432,7 +642,6 @@ class DashboardServer:
                         body = json.dumps(payload).encode()
                         self.send_response(status)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -446,11 +655,55 @@ class DashboardServer:
                         body = json.dumps({"error": str(e)}).encode()
                         self.send_response(500)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
                         return
+                if self.path.startswith("/api/flow/cancel"):
+                    # Cooperative stop: the worker checks this between assets,
+                    # so an in-flight download finishes rather than leaving a
+                    # half-written file. The manifest makes the next run resume.
+                    _FLOW_JOB["cancel"] = True
+                    body = json.dumps(dict(_FLOW_JOB)).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body); return
+
+                if self.path.startswith("/api/flow/backfill"):
+                    # Start a Flow project backfill (flow_backfill.py). Body:
+                    # {"url": "<flow project url>", "dest": "<folder>"?,
+                    #  "only": "image"|"video"?}
+                    try:
+                        length = int(self.headers.get("Content-Length", "0"))
+                        raw = self.rfile.read(length) if length > 0 else b"{}"
+                        payload = json.loads(raw or b"{}")
+                        url = (payload.get("url") or "").strip()
+                        dest = (payload.get("dest") or "").strip() or None
+                        only = (payload.get("only") or "").strip() or None
+                        if not url:
+                            body = json.dumps({"error": "url is required"}).encode()
+                            self.send_response(400)
+                        else:
+                            job = _flow_job_start(url, dest=dest, only=only)
+                            if job.get("error") == "a backfill is already running":
+                                body = json.dumps(job).encode()
+                                self.send_response(409)
+                            else:
+                                body = json.dumps(job).encode()
+                                self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body); return
+                    except Exception as e:
+                        body = json.dumps({"error": str(e)}).encode()
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body); return
                 if self.path.startswith("/api/config/video-pipeline"):
                     # Live switch of the video-gen engine (flow | grok).
                     # Mirrors /api/config/pipeline for video; persists to
@@ -468,7 +721,6 @@ class DashboardServer:
                             }).encode()
                             self.send_response(400)
                             self.send_header("Content-Type", "application/json")
-                            self.send_header("Access-Control-Allow-Origin", "*")
                             self.send_header("Content-Length", str(len(body)))
                             self.end_headers()
                             self.wfile.write(body)
@@ -488,7 +740,6 @@ class DashboardServer:
                         body = json.dumps({"ok": True, "pipeline": choice}).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -497,7 +748,6 @@ class DashboardServer:
                         body = json.dumps({"error": str(e)}).encode()
                         self.send_response(500)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -525,7 +775,6 @@ class DashboardServer:
                             }).encode()
                             self.send_response(400)
                             self.send_header("Content-Type", "application/json")
-                            self.send_header("Access-Control-Allow-Origin", "*")
                             self.send_header("Content-Length", str(len(body)))
                             self.end_headers()
                             self.wfile.write(body)
@@ -545,7 +794,6 @@ class DashboardServer:
                         body = json.dumps({"ok": True, "pipeline": choice}).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -554,7 +802,6 @@ class DashboardServer:
                         body = json.dumps({"error": str(e)}).encode()
                         self.send_response(500)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -614,7 +861,6 @@ class DashboardServer:
                             pass
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -623,7 +869,6 @@ class DashboardServer:
                         body = json.dumps({"error": str(e)}).encode()
                         self.send_response(500)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.end_headers()
                         self.wfile.write(body)
@@ -642,9 +887,188 @@ class DashboardServer:
                     self.send_header("Location", "/lotus-ui/dist/index.html" + query)
                     self.end_headers()
                     return
+                if not self._auth_ok():
+                    return self._deny()
                 import lotus_social as _social
                 if _social.handle_http(self, "GET"):
                     return
+                import lotus_ads_api as _ads
+                if _ads.handle_http(self, "GET"):
+                    return
+                # Publish queue: Shorts -> YouTube + Instagram via vidIQ (lotus_publish).
+                import lotus_publish as _publish
+                if _publish.handle_http(self, "GET"):
+                    return
+                if self.path.startswith("/api/flow/status"):
+                    body = json.dumps(dict(_FLOW_JOB)).encode()
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body); return
+
+                if self.path.startswith("/api/flow/folders"):
+                    # Every folder that holds a backfill manifest, newest
+                    # first — lets the dashboard switch between the results
+                    # of different Flow projects without re-running anything.
+                    try:
+                        _root = _live_projects_root()
+                        out = []
+                        for d in os.listdir(_root):
+                            mf = os.path.join(_root, d, ".flow_backfill.json")
+                            if not os.path.isfile(mf):
+                                continue
+                            n_img = n_vid = 0
+                            try:
+                                with open(mf) as fh:
+                                    mm = json.load(fh)
+                                for k, v in mm.items():
+                                    if k == "_enum":
+                                        continue
+                                    # Pre-sequential-naming manifests stored a
+                                    # bare path string; infer kind from it.
+                                    if isinstance(v, str):
+                                        kind = ("video" if v.lower().endswith(
+                                            (".mp4", ".webm", ".mov")) else "image")
+                                    elif isinstance(v, dict):
+                                        kind = v.get("kind") or "image"
+                                    else:
+                                        continue
+                                    if kind == "video":
+                                        n_vid += 1
+                                    else:
+                                        n_img += 1
+                            except Exception:
+                                pass
+                            out.append({"folder": d, "images": n_img,
+                                        "videos": n_vid,
+                                        "mtime": os.path.getmtime(mf)})
+                        out.sort(key=lambda r: -r["mtime"])
+                        body = json.dumps({"folders": out}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(body); return
+                    except Exception as e:
+                        body = json.dumps({"error": str(e)}).encode()
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body); return
+
+                if self.path.startswith("/api/flow/assets"):
+                    # Grid data for a backfilled folder: every still and clip
+                    # under <projects_root>/<folder>, newest-looking order kept
+                    # stable by name. Mirrors /api/pipelines/<id>/frames but
+                    # includes video, which that endpoint deliberately skips.
+                    try:
+                        from urllib.parse import urlparse, parse_qs
+                        qs = parse_qs(urlparse(self.path).query)
+                        folder = (qs.get("folder", [""])[0] or "").strip()
+                        if not folder:
+                            folder = _FLOW_JOB.get("folder") or ""
+                        if not folder:
+                            # No folder asked for and no live job: show the most
+                            # recent backfill. Its manifest is the marker — the
+                            # projects root is full of pipeline folders that
+                            # this view has nothing to do with.
+                            try:
+                                _root = _live_projects_root()
+                                _cands = []
+                                for _d in os.listdir(_root):
+                                    _m = os.path.join(_root, _d, ".flow_backfill.json")
+                                    if os.path.isfile(_m):
+                                        _cands.append((os.path.getmtime(_m), _d))
+                                if _cands:
+                                    folder = max(_cands)[1]
+                            except Exception:
+                                pass
+                        root = _live_projects_root()
+                        base = os.path.join(root, folder) if folder else ""
+                        assets = []
+                        # Files are named Frame1/Clip1… now, so the human
+                        # label lives in the manifest. Map basename→caption.
+                        _caps = {}
+                        try:
+                            _mf = os.path.join(base, ".flow_backfill.json")
+                            if base and os.path.isfile(_mf):
+                                with open(_mf) as _fh:
+                                    _m = json.load(_fh)
+                                for _k, _v in _m.items():
+                                    if _k == "_enum" or not isinstance(_v, dict):
+                                        continue
+                                    _pth = _v.get("path") or ""
+                                    if _pth:
+                                        _caps[os.path.basename(_pth)] = _v.get("caption") or ""
+                        except Exception:
+                            _caps = {}
+                        if base and os.path.isdir(base):
+                            for r, _, files in os.walk(base):
+                                for fn in sorted(files):
+                                    low = fn.lower()
+                                    if low.endswith((".png", ".jpg", ".jpeg", ".webp")):
+                                        kind = "image"
+                                    elif low.endswith((".mp4", ".webm", ".mov", ".gif")):
+                                        kind = "video"
+                                    else:
+                                        continue
+                                    fpath = os.path.join(r, fn)
+                                    rel = os.path.relpath(fpath, root).replace(os.sep, "/")
+                                    section = os.path.relpath(r, base).replace(os.sep, "/")
+                                    if section == ".":
+                                        section = ""
+                                    try:
+                                        size = os.path.getsize(fpath)
+                                    except OSError:
+                                        size = 0
+                                    assets.append({
+                                        "name": fn,
+                                        "caption": _caps.get(fn, ""),
+                                        "kind": kind,
+                                        "section": section,
+                                        "size": size,
+                                        "url": "/projects/" + rel,
+                                    })
+                        def _nat(t):
+                            out, num = [], ""
+                            for ch in t:
+                                if ch.isdigit():
+                                    num += ch
+                                else:
+                                    if num:
+                                        out.append((1, int(num), "")); num = ""
+                                    out.append((0, -1, ch.lower()))
+                            if num:
+                                out.append((1, int(num), ""))
+                            return out
+                        # Frame2 must precede Frame10 — plain string sort
+                        # would scatter the grid out of Flow's order.
+                        assets.sort(key=lambda a: (a["kind"] != "image",
+                                                   a["section"], _nat(a["name"])))
+                        body = json.dumps({
+                            "folder": folder,
+                            "dest": base,
+                            "count": len(assets),
+                            "assets": assets,
+                        }).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(body); return
+                    except Exception as e:
+                        body = json.dumps({"error": str(e)}).encode()
+                        self.send_response(500)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.end_headers()
+                        self.wfile.write(body); return
+
                 if self.path.startswith("/api/config"):
                     try:
                         import lotus_config as _lc
@@ -676,7 +1100,6 @@ class DashboardServer:
                         }).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -699,7 +1122,6 @@ class DashboardServer:
                         body = json.dumps({"settings": _h.all_settings()}).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -721,7 +1143,6 @@ class DashboardServer:
                         }).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -761,7 +1182,6 @@ class DashboardServer:
                                                "stats": _h.stats()}).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -834,7 +1254,6 @@ class DashboardServer:
                         }).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -867,7 +1286,6 @@ class DashboardServer:
                         body = json.dumps({"pipelines": rows}).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -886,7 +1304,6 @@ class DashboardServer:
                         body = json.dumps(snap, default=str).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
-                        self.send_header("Access-Control-Allow-Origin", "*")
                         self.send_header("Content-Length", str(len(body)))
                         self.send_header("Cache-Control", "no-store")
                         self.end_headers()
@@ -907,21 +1324,47 @@ class DashboardServer:
                     projects_dir_now = _live_projects_root()
                     parent_rel = os.path.relpath(parent, projects_dir_now)
                     imgs = []
-                    if os.path.isdir(parent):
-                        for root, _, files in os.walk(parent):
-                            for f in sorted(files):
+
+                    def _natural(name):
+                        # Frame2 before Frame10 — plain sorted() gives 1, 10, 11, 2.
+                        return [int(t) if t.isdigit() else t.lower()
+                                for t in re.split(r"(\d+)", name)]
+
+                    def _collect(folder, section_prefix=""):
+                        for root, _, files in os.walk(folder):
+                            for f in sorted(files, key=_natural):
                                 low = f.lower()
                                 if low.endswith((".png", ".jpg", ".jpeg", ".webp")):
                                     full = os.path.join(root, f)
                                     rel = os.path.relpath(full, projects_dir_now)
+                                    sec = os.path.relpath(os.path.dirname(full), folder)
+                                    sec = "" if sec == "." else sec
                                     imgs.append({
                                         "name": f,
                                         "url": "/projects/" + rel.replace(os.sep, "/"),
                                         "size": os.path.getsize(full),
-                                        "section": os.path.relpath(
-                                            os.path.dirname(full), parent
-                                        ) or "(root)",
+                                        "section": os.path.join(section_prefix, sec).rstrip(os.sep)
+                                                   or "(root)",
                                     })
+
+                    if os.path.isdir(parent):
+                        _collect(parent)
+                    # Multi-pipeline runs save to their own top-level folder
+                    # (`<slug>_<id>_<MMDDYYYY>`, see Pipeline.folder_name), not
+                    # under <brand><date>/ — so without this, today's view sat
+                    # empty while a carousel was saving fine. Section is
+                    # prefixed with the folder so each run groups separately.
+                    today_suffix = "_" + datetime.now().strftime("%m%d%Y")
+                    try:
+                        siblings = sorted(os.listdir(projects_dir_now))
+                    except OSError:
+                        siblings = []
+                    for name in siblings:
+                        full_dir = os.path.join(projects_dir_now, name)
+                        if (name.endswith(today_suffix)
+                                and os.path.realpath(full_dir) != os.path.realpath(parent)
+                                and os.path.isdir(full_dir)):
+                            _collect(full_dir, section_prefix=name)
                     body = json.dumps({"folder": parent_rel, "images": imgs}).encode()
                     self.send_response(200)
                     self.send_header("Content-Type", "application/json")
@@ -941,6 +1384,19 @@ class DashboardServer:
                         else "audio/ogg"
                     if self._serve_with_ranges(fs_path, ctype):
                         return
+                # Video playback needs HTTP Range or <video> won't scrub —
+                # and Safari/Electron won't even start without it. Same
+                # helper the recordings path uses.
+                if self.path.startswith("/projects/") and \
+                        self.path.split("?", 1)[0].lower().endswith(
+                            (".mp4", ".webm", ".mov")):
+                    fs_path = self.translate_path(self.path.split("?", 1)[0])
+                    low = fs_path.lower()
+                    ctype = ("video/mp4" if low.endswith(".mp4")
+                             else "video/webm" if low.endswith(".webm")
+                             else "video/quicktime")
+                    if self._serve_with_ranges(fs_path, ctype):
+                        return
                 # PNGs etc. need no-cache so a regenerated image (same path) reloads
                 if any(self.path.lower().endswith(ext) for ext in (".png", ".jpg", ".jpeg", ".webp")):
                     # Let parent serve, but inject no-cache header by wrapping
@@ -958,14 +1414,27 @@ class DashboardServer:
                 _p = self.path.split("?", 1)[0].lower()
                 if self.path.startswith("/projects/") or _p.endswith(".html"):
                     self.send_header("Cache-Control", "no-store")
-                self.send_header("Access-Control-Allow-Origin", "*")
+                origin = self.headers.get("Origin", "")
+                if origin in self._ALLOWED_ORIGINS:
+                    self.send_header("Access-Control-Allow-Origin", origin)
+                    self.send_header("Vary", "Origin")
+                tok = self._presented_token() if dashboard_self.require_token else ""
+                if tok and not self._token_eq(self._cookie_token()):
+                    self.send_header(
+                        "Set-Cookie",
+                        f"{self._COOKIE}={tok}; Path=/; HttpOnly; SameSite=Strict")
                 super().end_headers()
 
             def log_message(self, format, *args):
                 pass  # suppress access log
 
         try:
-            server = HTTPServer((self.bind, self.http_port), Handler)
+            # Threaded: a <video> streaming a long Range response, or one idle
+            # browser connection, used to block every other request (the
+            # dashboard went dark while an ad played). Handlers only read
+            # shared state or go through the agent's own locks.
+            ThreadingHTTPServer.daemon_threads = True
+            server = ThreadingHTTPServer((self.bind, self.http_port), Handler)
         except OSError as e:
             # EADDRINUSE — see _run_ws. Fail loud rather than die silently in
             # this daemon thread (a stale/orphaned mother holds the port).

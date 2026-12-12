@@ -17,10 +17,30 @@ from __future__ import annotations
 # asset from a preview regardless of aspect ratio.
 MIN_FULLRES_LONG_EDGE = 1600
 
+# ...but the long edge alone is not enough. Since 2026-12 Gemini also emits
+# 1080-px-wide images (1080x1350 for 4:5, 1080x1920 for 9:16) when a prompt
+# names those pixel sizes. A 9:16 one has a 1920 long edge and sailed through
+# the long-edge gate (Story1/Story3 of myth_7a595c41, 2026-12-12) although the
+# real asset is 1530x2720. Every preview/low-res size seen has a short edge of
+# <= 1080 (1080, 1024, 928); every real asset has >= 1344 (21:9 2K is
+# 3168x1344). 1200 sits in that gap.
+MIN_FULLRES_SHORT_EDGE = 1200
+
 
 def long_edge(path) -> int:
     """Return max(width, height) in pixels for an image file, or 0 if the file
-    is missing / unreadable / not an image.
+    is missing / unreadable / not an image."""
+    return max(image_size(path))
+
+
+def short_edge(path) -> int:
+    """Return min(width, height) in pixels, or 0 if unreadable."""
+    return min(image_size(path))
+
+
+def image_size(path) -> tuple:
+    """Return (width, height) in pixels for an image file, or (0, 0) if the
+    file is missing / unreadable / not an image.
 
     Format-agnostic on purpose: `gemini_bot` saves PNG, `flow_bot` saves JPEG
     (even when the target name ends in .png). Pillow handles every format the
@@ -32,7 +52,7 @@ def long_edge(path) -> int:
         with Image.open(path) as im:
             w, h = im.size
         if w and h:
-            return max(int(w), int(h))
+            return (int(w), int(h))
     except Exception:
         pass
     # Fallback: parse the container header directly (PNG + baseline JPEG).
@@ -40,12 +60,12 @@ def long_edge(path) -> int:
         with open(path, "rb") as fh:
             data = fh.read(65536)
     except Exception:
-        return 0
+        return (0, 0)
     # PNG: 8-byte signature, then IHDR width/height at bytes 16..24 (big-endian).
     if data[:8] == b"\x89PNG\r\n\x1a\n" and len(data) >= 24:
         w = int.from_bytes(data[16:20], "big")
         h = int.from_bytes(data[20:24], "big")
-        return max(w, h)
+        return (w, h)
     # JPEG: walk the marker segments to the Start-Of-Frame, which carries the
     # frame's height (offset +5) and width (offset +7).
     if data[:2] == b"\xff\xd8":
@@ -60,15 +80,18 @@ def long_edge(path) -> int:
             if 0xC0 <= marker <= 0xCF and marker not in (0xC4, 0xC8, 0xCC):
                 h = int.from_bytes(data[i + 5:i + 7], "big")
                 w = int.from_bytes(data[i + 7:i + 9], "big")
-                return max(w, h)
+                return (w, h)
             seg = int.from_bytes(data[i + 2:i + 4], "big")
             if seg <= 0:
                 break
             i += 2 + seg
-    return 0
+    return (0, 0)
 
 
 def is_fullres(path) -> bool:
     """True if the file at `path` is a real full-resolution asset (long edge
-    >= MIN_FULLRES_LONG_EDGE); False for previews/thumbnails/missing files."""
-    return long_edge(path) >= MIN_FULLRES_LONG_EDGE
+    >= MIN_FULLRES_LONG_EDGE and short edge >= MIN_FULLRES_SHORT_EDGE); False
+    for previews/thumbnails/1080-wide renders/missing files."""
+    w, h = image_size(path)
+    return (max(w, h) >= MIN_FULLRES_LONG_EDGE
+            and min(w, h) >= MIN_FULLRES_SHORT_EDGE)

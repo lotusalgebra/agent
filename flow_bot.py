@@ -422,7 +422,7 @@ async def _download_via_detail_view(page, new_src: str, save_to: str,
         # the frame is flagged) instead of shipping a low-res image.
         import lotus_imgutil
         edge = lotus_imgutil.long_edge(save_to)
-        if edge < lotus_imgutil.MIN_FULLRES_LONG_EDGE:
+        if not lotus_imgutil.is_fullres(save_to):
             try:
                 os.unlink(save_to)
             except Exception:
