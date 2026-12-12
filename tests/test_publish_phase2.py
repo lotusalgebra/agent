@@ -118,13 +118,23 @@ except ValueError:
 
 # ── combined audit: one vidIQ audit call + yt-audit on Claude ──
 calls.clear()
-lp.vidiq_call = lambda tool, args, timeout=0, purpose="": calls.append((tool, args)) or {"last30": {"views": 9000}}
+def _audit_stub(tool, args, timeout=0, purpose=""):
+    calls.append((tool, args))
+    if tool == "vidiq_youtube_channel_audit":
+        return {"answer": 'Call vidiq_job_poll with mcpJobId "job_06984d3f-5fbb-4217-9632-21ccc1ba004a" now'}
+    polls = sum(c[0] == "vidiq_job_poll" for c in calls)
+    return {"status": "inprogress"} if polls < 2 else {"status": "completed", "result": {"last30": {"views": 9000}}}
+lp.vidiq_call = _audit_stub
+import threading as _th; _th.Event.wait = lambda self, t=None: True   # no real sleeping in the poll loop
 seen = {}
 lp._claude = lambda prompt, allowed, timeout=0, cwd=None: (seen.update(prompt=prompt, allowed=allowed) or
                                                            [{"type": "result", "result": "## Snapshot\nONE fix: hooks"}])
 ls.REPORTS_DIR = tmp / "reports"
 a = ls.audit("youtube")
-check(calls == [("vidiq_youtube_channel_audit", {"channelId": "UCX"})], "audit: exactly one vidIQ audit call")
+check(calls[0] == ("vidiq_youtube_channel_audit", {"channelId": "UCX"}) and
+      sum(c[0] == "vidiq_youtube_channel_audit" for c in calls) == 1, "audit: exactly one paid audit call")
+check([c[0] for c in calls[1:]] == ["vidiq_job_poll", "vidiq_job_poll"] and
+      calls[1][1] == {"mcpJobId": "job_06984d3f-5fbb-4217-9632-21ccc1ba004a"}, "audit: polls the async job until completed")
 check(seen["allowed"] == ["Read"] and "yt-audit" in seen["prompt"] and '"views": 9000' in seen["prompt"],
       "audit: yt-audit skill gets the vidIQ data, Read only")
 check(Path(a["path"]).read_text().count("ONE fix") == 1 and list((tmp / "reports").glob("*_vidiq.json")),

@@ -495,8 +495,21 @@ def _audit_vidiq_youtube() -> dict:
     """vidIQ's one-call channel audit (10 credits, counted against the monthly cap) for the data,
     then the yt-audit skill on Claude Code (Pro login, no tools beyond Read) for the judgement."""
     import lotus_publish
-    data = lotus_publish.vidiq_call("vidiq_youtube_channel_audit", {"channelId": _yt_channel()},
-                                    purpose="channel audit")
+    started = lotus_publish.vidiq_call("vidiq_youtube_channel_audit", {"channelId": _yt_channel()},
+                                       purpose="channel audit")
+    return _audit_report(lotus_publish.await_job(started))      # async: poll the job (free)
+
+
+def audit_from_job(job_id: str) -> dict:
+    """Finish an audit whose vidIQ job was already paid for: poll it (free) and write the report."""
+    import lotus_publish
+    return _audit_report(lotus_publish.await_job({"mcpJobId": job_id}))
+
+
+def _audit_report(data) -> dict:
+    import lotus_publish
+    if lotus_publish._job_id(data) and not any(k in json.dumps(data) for k in ("views", "subscribers")):
+        raise RuntimeError("vidIQ returned a job handle, not audit data")
     REPORTS_DIR.mkdir(exist_ok=True)
     stamp = f"{datetime.now():%Y%m%d_%H%M%S}"
     (REPORTS_DIR / f"{stamp}_social_audit_youtube_vidiq.json").write_text(

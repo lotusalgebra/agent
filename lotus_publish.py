@@ -55,7 +55,8 @@ UPLOAD_TIMEOUT = int(os.environ.get("LOTUS_PUBLISH_UPLOAD_TIMEOUT", "1800"))
 _VIDIQ = "mcp__claude_ai_vidIQ__"
 # The only vidIQ tools this module ever runs; all free for YouTube/Instagram.
 FREE_TOOLS = ("vidiq_social_account_list", "vidiq_video_upload", "vidiq_social_post_draft_create",
-              "vidiq_social_post_draft_get", "vidiq_social_post_publish", "vidiq_social_post_status")
+              "vidiq_social_post_draft_get", "vidiq_social_post_publish", "vidiq_social_post_status",
+              "vidiq_job_poll")
 # Skill scripts the copy-drafting run may execute (exact paths, python3 only).
 COPY_SCRIPTS = ("yt-package/title.py", "insta-growth/scripts/caption.py",
                 "insta-growth/scripts/hookscore.py", "insta-growth/scripts/humanize.py")
@@ -242,6 +243,34 @@ def vidiq_call(tool: str, args: dict, timeout: int = CLAUDE_TIMEOUT, purpose: st
         if m:
             return json.loads(m.group(0))
         return {"_text": text}
+
+
+def _job_id(res: dict) -> Optional[str]:
+    """vidIQ async tools answer with a job to poll instead of the result."""
+    for d in _walk(res):
+        jid = d.get("mcpJobId")
+        if isinstance(jid, str) and jid:
+            return jid
+    m = re.search(r"\b(job_[0-9a-f-]{20,})\b", json.dumps(res))
+    return m.group(1) if m else None
+
+
+def await_job(res: dict, timeout_s: int = 900, every_s: int = 15) -> dict:
+    """If `res` is a vidIQ job handle, poll it (free) until it completes; else return `res`."""
+    jid = _job_id(res)
+    if not jid:
+        return res
+    deadline = datetime.now(timezone.utc).timestamp() + timeout_s
+    while True:
+        r = vidiq_call("vidiq_job_poll", {"mcpJobId": jid})
+        st = str(r.get("status") or "").lower()
+        if st == "completed":
+            return r.get("result") if isinstance(r.get("result"), (dict, list)) else r
+        if st in ("failed", "expired"):
+            raise RuntimeError(f"vidIQ job {jid} {st}: {json.dumps(r)[:300]}")
+        if datetime.now(timezone.utc).timestamp() > deadline:
+            raise RuntimeError(f"vidIQ job {jid} still running after {timeout_s}s; poll it later (free)")
+        threading.Event().wait(every_s)
 
 
 # ── settings + credits ledger ─────────────────────────────────────────────
