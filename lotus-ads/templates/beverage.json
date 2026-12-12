@@ -1,0 +1,102 @@
+{
+ "id": "beverage",
+ "template": "beverage",
+ "_template": {
+  "name": "Beverage",
+  "bestFor": "Soft drinks, juices, coffee, tea, energy drinks",
+  "look": "Bebas Neue, zoom-dissolve cuts, rising bubbles, cool liquid grade",
+  "archetype": "Contrast + lifestyle"
+ },
+ "_note": "Starter brief. Archetype and hooks follow the ad-creative hook system (two different hook moves for A/B, on-ramp continues the hook). Scene cards: review, callouts, split, countdown, checklist, agitate. Photos: Pixabay stock - swap in the client's own.",
+ "brand": {
+  "name": "Kiri Sparkling",
+  "primary": "#0B5E6B",
+  "accent": "#B8F25C",
+  "text": "#FFFFFF"
+ },
+ "formats": [
+  "9x16",
+  "4x5",
+  "1x1",
+  "16x9"
+ ],
+ "music": {
+  "src": "assets/music/sunset-house-grooves-tropical-house-paradise-538758.wav",
+  "start": 2.89,
+  "volume": 0.6
+ },
+ "voice": {
+  "provider": "none"
+ },
+ "endCardSec": 3.2,
+ "offer": {
+  "price": "₹60",
+  "chips": [
+   "Zero sugar",
+   "Real fruit",
+   "Serve chilled"
+  ]
+ },
+ "cta": {
+  "headline": "Taste the cold side",
+  "button": "Find it near you",
+  "sub": "Yuzu & mint · 330 ml"
+ },
+ "scenes": [
+  {
+   "dur": 2.3,
+   "image": "assets/stock/beverage/lemon-5846645.jpg"
+  },
+  {
+   "dur": 2.6,
+   "image": "assets/stock/beverage/lemon-4827093.jpg",
+   "text": "Same fizz. *Zero* sugar.",
+   "card": {
+    "type": "split",
+    "before": "assets/stock/beverage/ice-lemon-tea-1726270.jpg",
+    "beforeLabel": "Sugary soda",
+    "afterLabel": "Kiri · 0g"
+   }
+  },
+  {
+   "dur": 2.3,
+   "image": "assets/stock/beverage/cocktail-6403650.jpg",
+   "text": "Real *yuzu*. Fresh mint.",
+   "card": {
+    "type": "callouts",
+    "items": [
+     {
+      "text": "Real yuzu",
+      "x": 0.66,
+      "y": 0.78
+     },
+     {
+      "text": "Fresh mint",
+      "x": 0.42,
+      "y": 0.36
+     }
+    ]
+   }
+  },
+  {
+   "dur": 2.1,
+   "image": "assets/stock/beverage/black-background-5047878.jpg",
+   "big": "3°C",
+   "text": "Best served *ice cold*"
+  }
+ ],
+ "variants": [
+  {
+   "id": "swap",
+   "kicker": "Summer swap",
+   "hook": "Swap your cola for *this*",
+   "_move": "contrast"
+  },
+  {
+   "id": "summer",
+   "kicker": "New flavour",
+   "hook": "Summer in a *can*",
+   "_move": "curiosity"
+  }
+ ]
+}
