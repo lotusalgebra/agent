@@ -538,6 +538,10 @@ class DashboardServer:
                 import lotus_publish as _publish
                 if _publish.handle_http(self, "POST"):
                     return
+                # Cinematic films (lotus_film / the cinematic-film skill), phase 3.
+                import lotus_film as _film
+                if _film.handle_http(self, "POST"):
+                    return
                 # Reveal an already-saved frame in the OS file manager (Finder
                 # on macOS). The frame is rendered straight to the project
                 # folder, so the UI's old "download" affordance — which popped a
@@ -898,6 +902,10 @@ class DashboardServer:
                 # Publish queue: Shorts -> YouTube + Instagram via vidIQ (lotus_publish).
                 import lotus_publish as _publish
                 if _publish.handle_http(self, "GET"):
+                    return
+                # Cinematic films (lotus_film / the cinematic-film skill), phase 3.
+                import lotus_film as _film
+                if _film.handle_http(self, "GET"):
                     return
                 if self.path.startswith("/api/flow/status"):
                     body = json.dumps(dict(_FLOW_JOB)).encode()

@@ -414,6 +414,10 @@ def prepare(video_path: str, publish_at: Optional[str] = None, draft_copy: bool 
     video = Path(os.path.expanduser(video_path)).resolve()
     if not video.is_file() or video.suffix.lower() not in (".mp4", ".mov"):
         raise ValueError(f"need an .mp4 or .mov file: {video}")
+    for d in list(video.parents)[:3]:             # a LOTUS film (lotus_film) must carry the user's own voice
+        f = d / "lotus_film.json"
+        if f.is_file() and json.loads(f.read_text()).get("voice") != "own":
+            raise ValueError("this film still has the scratch (TTS) voice; record your own takes first")
     meta = _probe(video)
     problems = []
     if meta["width"] and meta["height"] and meta["height"] <= meta["width"]:

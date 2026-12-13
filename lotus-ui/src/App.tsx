@@ -4,7 +4,7 @@ import {
   Activity, Archive, Brain, Check, CheckCircle2, ChevronLeft, ChevronRight,
   CircleCheck, Clock, Download, FileText, FolderOpen, Grid3X3, Home, Image,
   ImageOff, Inbox, LayoutGrid, Library, ListChecks, Maximize2, Megaphone, Mic,
-  MessageSquareReply, RefreshCw, Search, Send, Settings, Sparkles, StopCircle, Trash2, Workflow,
+  Clapperboard, MessageSquareReply, RefreshCw, Search, Send, Settings, Sparkles, StopCircle, Trash2, Workflow,
   X, Zap,
 } from 'lucide-react';
 
@@ -6648,6 +6648,149 @@ function ClaudeOverlay({ claude, onClose, onRetry, onApprove, onSpeak }: {
    separate app-side grid to keep in sync.
    ══════════════════════════════════════════════════════════════════════ */
 /* ══════════════════════════════════════════════════════════════════════
+   Films — the cinematic-film skill as a LOTUS step (lotus_film.py, /api/film/*).
+   topic → beats (approve) → look stills + 30 s draft (approve) → your own voice
+   takes → final render (approve) → Publish queue. The scratch TTS voice is only
+   for timing; a film cannot reach Publish until every take is the user's voice.
+   ══════════════════════════════════════════════════════════════════════ */
+interface FilmTake { take: string; lines: number; state: 'missing' | 'scratch' | 'own' }
+interface Film {
+  slug: string; title: string; topic: string; stage: string; gate: string | null; running: boolean;
+  error: string | null; log: string[]; lint?: string[]; beats_md?: string; look_sheet?: string; draft?: string;
+  final?: string; takes?: FilmTake[]; recording_script?: string; folder: string; post_id?: number; voice: string | null; updated: string;
+}
+
+function FilmsView() {
+  const token = (() => { try { return localStorage.getItem('lotus_token') || ''; } catch { return ''; } })();
+  const auth = { Authorization: `Bearer ${token}` };
+  const [films, setFilms] = useState<Film[]>([]);
+  const [err, setErr] = useState('');
+  const [form, setForm] = useState({ topic: '', title: '', notes: '', lang: 'hi' });
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<Record<string, boolean>>({});
+
+  const load = useCallback(async () => {
+    try {
+      const r = await fetch('/api/film/films', { headers: auth });
+      if (r.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
+      setFilms((await r.json()).films || []);
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+  useEffect(() => {
+    const first = setTimeout(load, 0);
+    const t = setInterval(load, 5000);
+    return () => { clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  const post = async (url: string, body: object, key: string) => {
+    setErr(''); setBusy(b => ({ ...b, [key]: true }));
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      return true;
+    } catch (e) { setErr(`${key}: ${e instanceof Error ? e.message : String(e)}`); return false; }
+    finally { setBusy(b => ({ ...b, [key]: false })); load(); }
+  };
+  const file = (f: Film, rel: string) =>
+    `/api/film/${f.slug}/file?path=${encodeURIComponent(rel)}&token=${encodeURIComponent(token)}&v=${encodeURIComponent(f.updated)}`;
+
+  const panel = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+  const input = 'w-full rounded-lg px-3 py-2 text-[13px] text-slate-100 outline-none';
+  const inputStyle = { background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' };
+  const btn = (bg: string, fg = '#0b1020') => ({ background: bg, color: fg });
+  const gateLabel: Record<string, string> = { beats: 'Approve the beats', look: 'Approve the look', voice: 'Record your voice', final: 'Approve the final film' };
+  const approveLabel: Record<string, string> = { beats: 'Approve beats → build', look: 'Approve look → record voice', voice: 'Build with my voice', final: 'Send to Publish queue' };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1100px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Clapperboard size={20} color="#f97316" />
+          <h2 className="text-xl font-semibold text-white">Films</h2>
+          <span className="text-[11px] text-slate-500 ml-2">cinematic-film skill · 9:16 · 0 credits</span>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          A topic becomes a narrated cinematic Short. You approve the beats, then the look, then record <b className="text-slate-200">your own voice</b>;
+          the scratch voice is only for timing and never leaves this tab. The final film goes to the Publish queue for its own approval.
+        </p>
+
+        <div className="rounded-xl p-4 mb-5 grid gap-2" style={panel}>
+          <textarea value={form.topic} onChange={e => setForm({ ...form, topic: e.target.value })} rows={2}
+            placeholder="Topic, e.g. How the S-400 tracks a stealth fighter" className={input} style={inputStyle} />
+          <div className="flex gap-2">
+            <input value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="Short title (folder name), optional" className={input} style={inputStyle} />
+            <select value={form.lang} onChange={e => setForm({ ...form, lang: e.target.value })} className="rounded-lg px-2 text-[13px] text-slate-100" style={inputStyle}>
+              <option value="hi">Hindi</option><option value="en">English</option>
+            </select>
+          </div>
+          <input value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Direction (angle, facts to include, length), optional" className={input} style={inputStyle} />
+          <div>
+            <button disabled={form.topic.trim().length < 3 || busy.new}
+              onClick={async () => { if (await post('/api/film/new', form, 'new')) setForm({ topic: '', title: '', notes: '', lang: form.lang }); }}
+              className="px-3 py-2 rounded-lg text-[12px] font-semibold disabled:opacity-40" style={btn('#f97316')}>Start film</button>
+          </div>
+        </div>
+        {err && <div className="text-[12px] text-red-300 mb-3">{err}</div>}
+        {films.length === 0 && <div className="text-[13px] text-slate-500">No films yet.</div>}
+
+        {films.map(f => (
+          <div key={f.slug} className="rounded-xl p-4 mb-4" style={panel}>
+            <div className="flex items-center gap-2 mb-1">
+              <span className="text-[15px] font-semibold text-white">{f.title}</span>
+              <span className="text-[11px] px-2 py-0.5 rounded-full" style={{ background: '#1e293b', color: f.error ? '#fca5a5' : f.running ? '#93c5fd' : '#fdba74' }}>
+                {f.error ? 'failed' : f.running ? `working: ${f.stage}` : f.gate ? gateLabel[f.gate] : f.stage === 'published_queue' ? `in Publish as #${f.post_id}` : f.stage}
+              </span>
+              <span className="text-[11px] text-slate-500 ml-auto truncate max-w-[45%]">{f.folder}</span>
+            </div>
+            {(f.running || f.error) && f.log?.length > 0 && (
+              <pre className="text-[11px] text-slate-400 whitespace-pre-wrap mb-2">{f.log.slice(-4).join('\n')}</pre>)}
+            {f.error && (
+              <div className="text-[12px] text-red-300 mb-2 whitespace-pre-wrap">{f.error.slice(0, 600)}
+                <button onClick={() => post(`/api/film/${f.slug}/retry`, {}, f.slug)} className="ml-3 px-2 py-0.5 rounded text-[11px]" style={btn('#334155', '#e2e8f0')}>Retry</button>
+              </div>)}
+
+            {!f.running && f.gate === 'beats' && f.beats_md && (
+              <pre className="text-[12px] text-slate-200 whitespace-pre-wrap max-h-[420px] overflow-y-auto rounded-lg p-3 mb-2" style={inputStyle}>{f.beats_md}</pre>)}
+            {!f.running && (f.gate === 'look' || f.gate === 'final') && (
+              <div className="flex gap-3 mb-2 items-start">
+                {f.look_sheet && <img src={file(f, f.look_sheet)} className="rounded-lg max-w-[62%]" alt="one still per line" />}
+                {(f.gate === 'final' ? f.final : f.draft) && (
+                  <video src={file(f, (f.gate === 'final' ? f.final : f.draft) as string)} controls preload="metadata" className="rounded-lg max-h-[520px]" />)}
+              </div>)}
+            {!f.running && f.gate === 'voice' && (
+              <div className="text-[12px] text-slate-300 mb-2">
+                Read <code>{f.recording_script}</code> in the film folder and save each take as <code>audio/takes/&lt;take&gt;.wav</code> (or .m4a / .mp3).
+                <table className="mt-2">
+                  <tbody>{(f.takes || []).map(t => (
+                    <tr key={t.take}><td className="pr-4 font-mono">{t.take}</td><td className="pr-4 text-slate-500">{t.lines} lines</td>
+                      <td style={{ color: t.state === 'own' ? '#86efac' : t.state === 'scratch' ? '#fbbf24' : '#fca5a5' }}>
+                        {t.state === 'own' ? 'your voice ✓' : t.state === 'scratch' ? 'still scratch' : 'missing'}</td></tr>))}</tbody>
+                </table>
+              </div>)}
+
+            {!f.running && !f.error && f.gate && (
+              <div className="flex gap-2 items-center mt-2">
+                <button disabled={busy[f.slug] || (f.gate === 'voice' && (f.takes || []).some(t => t.state !== 'own'))}
+                  onClick={() => post(`/api/film/${f.slug}/approve`, {}, f.slug)}
+                  className="px-3 py-1.5 rounded-lg text-[12px] font-semibold whitespace-nowrap disabled:opacity-40" style={btn('#22c55e', '#06210f')}>{approveLabel[f.gate]}</button>
+                {f.gate !== 'voice' && <>
+                  <input value={notes[f.slug] || ''} onChange={e => setNotes(n => ({ ...n, [f.slug]: e.target.value }))}
+                    placeholder={f.gate === 'beats' ? 'What to change in the script…' : 'What to change in the look…'} className={input} style={inputStyle} />
+                  <button disabled={!(notes[f.slug] || '').trim() || busy[f.slug]}
+                    onClick={async () => { if (await post(`/api/film/${f.slug}/revise`, { notes: notes[f.slug] }, f.slug)) setNotes(n => ({ ...n, [f.slug]: '' })); }}
+                    className="px-3 py-1.5 rounded-lg text-[12px] whitespace-nowrap disabled:opacity-40" style={btn('#334155', '#e2e8f0')}>Revise</button>
+                </>}
+              </div>)}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════════════
    Publish — finished Shorts -> YouTube Shorts + Instagram Reel (vidIQ).
    Backed by lotus_publish.py via /api/publish/* (bearer token). Everything
    is reviewed here first; Approve sends it live (or schedules it) and is
@@ -7715,7 +7858,7 @@ export default function App() {
   const [input, setInput] = useState('');
   const [config, setConfig] = useState<LotusConfig | null>(null);
   const [configErr, setConfigErr] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'main' | 'actions' | 'pipeline' | 'pipelines' | 'queue' | 'gallery' | 'recordings' | 'flow' | 'social' | 'ads' | 'publish'>('main');
+  const [activeTab, setActiveTab] = useState<'main' | 'actions' | 'pipeline' | 'pipelines' | 'queue' | 'gallery' | 'recordings' | 'flow' | 'social' | 'ads' | 'publish' | 'films'>('main');
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [recorder, setRecorder] = useState<{active: boolean; elapsed_s: number; file: string | null}>(
     { active: false, elapsed_s: 0, file: null });
@@ -8174,11 +8317,12 @@ export default function App() {
             { key: 'queue',      label: 'Queue',      Icon: ListChecks, tone: '#a78bfa' },
             { key: 'gallery',    label: 'Gallery',    Icon: Library,  tone: '#a855f7' },
             { key: 'flow',       label: 'Flow Backfill', Icon: Download, tone: '#22d3ee' },
+            { key: 'films',      label: 'Films',      Icon: Clapperboard, tone: '#f97316' },
             { key: 'publish',    label: 'Publish',    Icon: Send,     tone: '#22c55e' },
             { key: 'social',     label: 'Social',     Icon: MessageSquareReply, tone: '#e1306c' },
             { key: 'ads',        label: 'Ads',        Icon: Megaphone, tone: '#facc15' },
             { key: 'recordings', label: 'Recordings', Icon: Mic,      tone: '#ef4444' },
-          ] as { key: 'main'|'actions'|'pipeline'|'pipelines'|'queue'|'gallery'|'recordings'|'flow'|'social'|'ads'|'publish'; label: string; Icon: any; tone: string }[]).map((t) => {
+          ] as { key: 'main'|'actions'|'pipeline'|'pipelines'|'queue'|'gallery'|'recordings'|'flow'|'social'|'ads'|'publish'|'films'; label: string; Icon: any; tone: string }[]).map((t) => {
             const isActive = activeTab === t.key;
             return (
               <button key={t.key}
@@ -8346,6 +8490,8 @@ export default function App() {
             <GalleryTab />
           ) : activeTab === 'flow' ? (
             <FlowBackfillView />
+          ) : activeTab === 'films' ? (
+            <FilmsView />
           ) : activeTab === 'publish' ? (
             <PublishView />
           ) : activeTab === 'social' ? (
