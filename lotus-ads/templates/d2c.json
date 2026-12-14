@@ -1,0 +1,102 @@
+{
+ "id": "d2c",
+ "template": "d2c",
+ "_template": {
+  "name": "Online Brand (D2C)",
+  "bestFor": "Skincare, fashion, wellness & D2C websites",
+  "look": "Outfit, UGC-style pill captions, soft bokeh, star rating + coupon end card",
+  "archetype": "Social proof"
+ },
+ "_note": "Starter brief. Archetype and hooks follow the ad-creative hook system (two different hook moves for A/B, on-ramp continues the hook). Scene cards: review, callouts, split, countdown, checklist, agitate. Photos: Pixabay stock - swap in the client's own.",
+ "brand": {
+  "name": "Glowra",
+  "primary": "#4A1D8F",
+  "accent": "#F5A3E6",
+  "text": "#FFFFFF"
+ },
+ "formats": [
+  "9x16",
+  "4x5",
+  "1x1",
+  "16x9"
+ ],
+ "music": {
+  "src": "assets/music/alex-morgan-lofi-cocktail-bar-568153.wav",
+  "start": 2.23,
+  "volume": 0.6
+ },
+ "voice": {
+  "provider": "none"
+ },
+ "endCardSec": 3.2,
+ "offer": {
+  "item": "Vitamin C Glow Serum",
+  "price": "₹799",
+  "mrp": "₹1,099",
+  "rating": 4.8,
+  "reviews": "10,000+ reviews",
+  "code": "GLOW15",
+  "chips": [
+   "Dermat tested",
+   "Cruelty free",
+   "Free shipping"
+  ]
+ },
+ "cta": {
+  "headline": "Glow up in 21 days",
+  "button": "Shop now",
+  "sub": "glowra.example"
+ },
+ "scenes": [
+  {
+   "dur": 2.4,
+   "image": "assets/stock/d2c/woman-6670766.jpg"
+  },
+  {
+   "dur": 3.0,
+   "image": "assets/stock/d2c/woman-8826707.jpg",
+   "text": "",
+   "card": {
+    "type": "review",
+    "quote": "My dark spots faded in three weeks. Finally a serum that works.",
+    "name": "Ananya R.",
+    "detail": "Delhi",
+    "rating": 5
+   }
+  },
+  {
+   "dur": 2.8,
+   "image": "assets/stock/d2c/essential-oils-2535803.jpg",
+   "text": "",
+   "card": {
+    "type": "checklist",
+    "title": "What's inside",
+    "items": [
+     "15% Vitamin C",
+     "Hyaluronic acid",
+     "No parabens or fragrance"
+    ]
+   }
+  },
+  {
+   "dur": 2.1,
+   "image": "assets/stock/d2c/care-4722268.jpg",
+   "big": "10K+",
+   "text": "*Happy* customers"
+  }
+ ],
+ "variants": [
+  {
+   "id": "review",
+   "kicker": "Real review",
+   "hook": "My skin *finally* stopped breaking out",
+   "_move": "first-person"
+  },
+  {
+   "id": "routine",
+   "kicker": "Dermat tested",
+   "hook": "The *one-step* glow routine",
+   "_move": "curiosity"
+  }
+ ]
+}

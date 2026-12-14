@@ -1,0 +1,110 @@
+{
+ "id": "ecommerce",
+ "template": "ecommerce",
+ "_template": {
+  "name": "E-commerce",
+  "bestFor": "Sales, launches, marketplace & Shopify stores",
+  "look": "Bold Montserrat, whip-slide cuts, price tag + discount burst, confetti end card",
+  "archetype": "Offer + product demo"
+ },
+ "_note": "Starter brief. Archetype and hooks follow the ad-creative hook system (two different hook moves for A/B, on-ramp continues the hook). Scene cards: review, callouts, split, countdown, checklist, agitate. Photos: Pixabay stock - swap in the client's own.",
+ "brand": {
+  "name": "CartNova",
+  "primary": "#C8102E",
+  "accent": "#FFD60A",
+  "text": "#FFFFFF"
+ },
+ "formats": [
+  "9x16",
+  "4x5",
+  "1x1",
+  "16x9"
+ ],
+ "music": {
+  "src": "assets/music/kulakovka-victorious-607946.wav",
+  "start": 16.5,
+  "volume": 0.7
+ },
+ "voice": {
+  "provider": "none"
+ },
+ "endCardSec": 3.2,
+ "offer": {
+  "item": "AirStride Runner",
+  "price": "₹2,499",
+  "mrp": "₹4,999",
+  "badge": "50% OFF",
+  "code": "STRIDE10",
+  "chips": [
+   "Free delivery",
+   "7-day returns",
+   "Cash on delivery"
+  ]
+ },
+ "cta": {
+  "headline": "Grab yours before midnight",
+  "button": "Shop now",
+  "sub": "cartnova.example · Free delivery"
+ },
+ "scenes": [
+  {
+   "dur": 2.3,
+   "image": "assets/stock/ecommerce/hoes-5262216.jpg"
+  },
+  {
+   "dur": 2.4,
+   "image": "assets/stock/ecommerce/running-shoes-2263268.jpg",
+   "text": "Built for *all-day* runs",
+   "card": {
+    "type": "callouts",
+    "items": [
+     {
+      "text": "Breathable mesh",
+      "x": 0.32,
+      "y": 0.3
+     },
+     {
+      "text": "Memory-foam sole",
+      "x": 0.62,
+      "y": 0.72
+     },
+     {
+      "text": "Only 280 g",
+      "x": 0.7,
+      "y": 0.45
+     }
+    ]
+   }
+  },
+  {
+   "dur": 2.4,
+   "image": "assets/stock/ecommerce/shopping-791585.jpg",
+   "text": "Ends at *midnight*",
+   "card": {
+    "type": "countdown",
+    "label": "Sale ends in",
+    "hours": 5
+   }
+  },
+  {
+   "dur": 2.1,
+   "image": "assets/stock/ecommerce/sneep-crew-6306330.jpg",
+   "big": "FREE",
+   "text": "Returns for *7 days*"
+  }
+ ],
+ "variants": [
+  {
+   "id": "sale",
+   "kicker": "Mega sale",
+   "hook": "*50% off* ends tonight",
+   "_move": "proof-first offer"
+  },
+  {
+   "id": "worn",
+   "kicker": "Be honest",
+   "hook": "Still running in *worn-out* shoes?",
+   "_move": "question"
+  }
+ ]
+}

@@ -3,8 +3,8 @@ import { motion, AnimatePresence } from 'framer-motion';
 import {
   Activity, Archive, Brain, Check, CheckCircle2, ChevronLeft, ChevronRight,
   CircleCheck, Clock, Download, FileText, FolderOpen, Grid3X3, Home, Image,
-  ImageOff, Inbox, LayoutGrid, Library, ListChecks, Maximize2, Mic,
-  RefreshCw, Search, Settings, Sparkles, StopCircle, Trash2, Workflow,
+  ImageOff, Inbox, LayoutGrid, Library, ListChecks, Maximize2, Megaphone, Mic,
+  Clapperboard, MessageSquareReply, RefreshCw, Search, Send, Settings, Sparkles, StopCircle, Trash2, Workflow,
   X, Zap,
 } from 'lucide-react';
 
@@ -36,6 +36,7 @@ interface Frame  {
   section?: string;                           // Post1..PostN, for label on upload tooltip
   slide_idx?: number;
   retry_count?: number;                       // ReviewAgent's 3-attempt retry counter
+  media?: 'image' | 'video';                  // 'video' → render a <video> clip, not <img>
 }
 interface AgentHealth {
   name: string;
@@ -69,6 +70,7 @@ interface PipelineSummary {
   statuses: Record<string, number>;
   by_source: Record<string, number>;
   created_at?: number;
+  pipeline_type?: 'image' | 'video' | 'flow_image';   // pipeline kind
 }
 interface PipelineError {
   ts: number;                       // unix seconds
@@ -80,6 +82,7 @@ interface PipelineError {
 interface PipelineState {
   id: string; name: string; stage: StageKey;
   source_md?: string;
+  pipeline_type?: 'image' | 'video' | 'flow_image';   // pipeline kind
   prompts: Prompt[]; frames: Frame[];
   save_section?: string; processing?: boolean; processing_label?: string; error?: string;
   created_at?: number | string;
@@ -147,6 +150,21 @@ const STAGES: { key: StageKey; title: string; desc: string; IconKey: string; col
   { key:'save',           title:'Save',          desc:'Drop approved frames into the destination folder.', IconKey:'Archive',       color:'accent' },
   { key:'done',           title:'Complete',      desc:'All frames saved with the correct hierarchy.',      IconKey:'CircleCheck',   color:'green'  },
 ];
+
+// Flow Video pipeline stage graph — SAME keys as STAGES (the backend FSM is
+// shared), only labels/descriptions differ so the ReactFlow view reads as a
+// video flow. PipelineCanvas picks this when pipeline_type === 'video'.
+const VIDEO_STAGES: { key: StageKey; title: string; desc: string; IconKey: string; color: string }[] = [
+  { key:'ask_location',   title:'Source',        desc:'Pick the markdown file with your video prompts.',      IconKey:'FileText',    color:'cyan'   },
+  { key:'review_prompts', title:'Prompts',       desc:'Verify each prompt, then click Start Generation.',     IconKey:'ListChecks',  color:'amber'  },
+  { key:'generating',     title:'Render Clips',  desc:'Flow / Veo renders a clip from each prompt.',          IconKey:'Sparkles',    color:'violet' },
+  { key:'review_frames',  title:'Review Clips',  desc:'Play, approve, deny, or re-render each clip.',         IconKey:'LayoutGrid',  color:'violet' },
+  { key:'save',           title:'Save',          desc:'Finalise approved clips in the destination folder.',   IconKey:'Archive',     color:'accent' },
+  { key:'done',           title:'Complete',      desc:'All clips saved.',                                     IconKey:'CircleCheck', color:'green'  },
+];
+
+// Convenience: the correct stage list for a pipeline's type.
+const stagesFor = (t?: string) => (t === 'video' ? VIDEO_STAGES : STAGES);
 
 const COLOR_HEX: Record<string, string> = {
   cyan: '#00e5ff', amber: '#fbbf24', violet: '#a78bfa', accent: '#ff6b35', green: '#10b981',
@@ -580,10 +598,12 @@ function PipelineCanvas({ pipeline, selected, onSelect, onCancel, onEmergencySto
   const resetLayout = useCallback(() => setNodePositions({}), []);
 
   const { nodes, edges } = useMemo(() => {
-    const activeIdx = pipeline ? STAGES.findIndex(s => s.key === pipeline.stage) : -1;
+    const STG = stagesFor(pipeline?.pipeline_type);
+    const unit = pipeline?.pipeline_type === 'video' ? 'clips' : 'frames';
+    const activeIdx = pipeline ? STG.findIndex(s => s.key === pipeline.stage) : -1;
     const allDone = pipeline?.stage === 'done';
 
-    const nodes: Node<NodeData>[] = STAGES.map((s, i) => {
+    const nodes: Node<NodeData>[] = STG.map((s, i) => {
       const state: NodeData['state'] = i === activeIdx ? 'active'
                                     : (i < activeIdx || allDone) ? 'done' : 'pending';
       let footer = '';
@@ -598,7 +618,7 @@ function PipelineCanvas({ pipeline, selected, onSelect, onCancel, onEmergencySto
         } else if (s.key === 'generating') {
           const gen = pipeline.frames.filter(f => f.temp_url || f.final_url).length;
           const total = pipeline.prompts.length || pipeline.frames.length;
-          footer = `${gen}/${total} frames rendered`;
+          footer = `${gen}/${total} ${unit} rendered`;
           if (state === 'active' && pipeline.prompts.length) progress = gen / pipeline.prompts.length;
           // Live ETA — (elapsed / done) × remaining; only once we have >=2
           // samples so the first render doesn't produce a wild estimate.
@@ -613,7 +633,7 @@ function PipelineCanvas({ pipeline, selected, onSelect, onCancel, onEmergencySto
             }
           }
         } else if (s.key === 'review_frames') {
-          footer = `${pipeline.frames.length} frames · ${approved} approved`;
+          footer = `${pipeline.frames.length} ${unit} · ${approved} approved`;
           if (state === 'active' && pipeline.frames.length) progress = approved / pipeline.frames.length;
         } else if (s.key === 'save') {
           footer = pipeline.save_section ? `→ ${pipeline.save_section}` : '(choose destination)';
@@ -640,19 +660,19 @@ function PipelineCanvas({ pipeline, selected, onSelect, onCancel, onEmergencySto
     });
 
     const edges: Edge[] = [];
-    for (let i = 0; i < STAGES.length - 1; i++) {
+    for (let i = 0; i < STG.length - 1; i++) {
       const done = i < activeIdx || allDone;
       const active = i === activeIdx - 1 && !allDone;
       edges.push({
-        id: `${STAGES[i].key}-${STAGES[i+1].key}`,
-        source: STAGES[i].key, target: STAGES[i+1].key,
+        id: `${STG[i].key}-${STG[i+1].key}`,
+        source: STG[i].key, target: STG[i+1].key,
         type: 'smoothstep',
         className: done ? 'done' : active ? 'active' : 'pending',
         markerEnd: { type: 'arrowclosed' as any, width: 18, height: 18 },
       });
     }
     return { nodes, edges };
-  }, [pipeline, selected, onSelect, stageElapsed, nodePositions]);
+  }, [pipeline, selected, onSelect, stageElapsed, nodePositions, pipeline?.pipeline_type]);
 
   return (
     <div style={{ width: '100%', height: '100%', position: 'relative' }}>
@@ -719,7 +739,7 @@ interface UploadClassification {
   verdict: 'yes' | 'no' | 'uncertain';
   confidence: number;
   reason: string;
-  source: 'heuristic' | 'gemma' | 'fallback';
+  source: 'heuristic' | 'claude' | 'gemma' | 'fallback';
 }
 
 function SourceDropzone({ onPath, currentPath }: { onPath: (p: string) => void; currentPath?: string }) {
@@ -1175,7 +1195,8 @@ function StageDetail({ pipeline, selected, config, onAction, onClose, alerts, on
   }, [pipeline, selected, lightboxFrame, onAction, onClose]);
 
   if (!pipeline || !selected) return null;
-  const meta = STAGES.find(s => s.key === selected)!;
+  const isVideo = pipeline.pipeline_type === 'video';
+  const meta = stagesFor(pipeline.pipeline_type).find(s => s.key === selected)!;
   const accent = COLOR_HEX[meta.color];
 
   // Filter frames per tab so long lists stay manageable.
@@ -2154,7 +2175,14 @@ function StageDetail({ pipeline, selected, config, onAction, onClose, alerts, on
                       (e.currentTarget as HTMLElement).style.borderColor = withAlpha(badgeColor, 0.22);
                     }}>
                     {url ? (
-                      <img src={url} alt="" style={{ width: '100%', aspectRatio: '1', objectFit: 'cover', borderRadius: 4 }} />
+                      (isVideo || f.media === 'video') ? (
+                        <video src={url} muted loop playsInline preload="metadata"
+                          onMouseEnter={(e) => { (e.currentTarget as HTMLVideoElement).play().catch(()=>{}); }}
+                          onMouseLeave={(e) => { const v = e.currentTarget as HTMLVideoElement; v.pause(); v.currentTime = 0; }}
+                          style={{ width: '100%', aspectRatio: '1', objectFit: 'cover', borderRadius: 4, background: '#000' }} />
+                      ) : (
+                        <img src={url} alt="" style={{ width: '100%', aspectRatio: '1', objectFit: 'cover', borderRadius: 4 }} />
+                      )
                     ) : (
                       <div style={{
                         width: '100%', aspectRatio: '1', borderRadius: 4,
@@ -2263,6 +2291,32 @@ function StageDetail({ pipeline, selected, config, onAction, onClose, alerts, on
                                    background: 'rgba(127,138,163,0.18)', color: '#7f8aa3',
                                    border: '1px solid rgba(127,138,163,0.3)', cursor: 'pointer',
                                    textTransform: 'uppercase', letterSpacing: '0.08em' }}>⊝ Skip</button>
+                      </div>
+                    )}
+                    {/* Manual upload is ALWAYS available (not just for failed
+                        frames) so a low-res or unwanted frame in any state —
+                        generating, pending_review, approved — can be replaced
+                        with a hand-picked full-res image. Failed frames already
+                        carry their own Upload in the recovery toolbar above. */}
+                    {f.status !== 'failed' && (
+                      <div style={{ display: 'flex', marginTop: 6 }}>
+                        <button onClick={(e) => {
+                          e.stopPropagation();
+                          const input = document.createElement('input');
+                          input.type = 'file';
+                          input.accept = 'image/*';
+                          input.onchange = async (evt: Event) => {
+                            const file = (evt.target as HTMLInputElement).files?.[0];
+                            if (!file) return;
+                            await tryUpload(f.id, file);
+                          };
+                          input.click();
+                        }}
+                          title={`Upload a full-res image manually — saves to ${f.section}/Frame${(f.slide_idx ?? 0) + 1}.png (you'll get an Overwrite / Save-As prompt if it already exists)`}
+                          style={{ flex: 1, fontSize: 9, padding: '4px 0', borderRadius: 4, fontWeight: 700,
+                                   background: 'rgba(167,139,250,0.12)', color: '#a78bfa',
+                                   border: '1px solid rgba(167,139,250,0.28)', cursor: 'pointer',
+                                   textTransform: 'uppercase', letterSpacing: '0.08em' }}>↑ Upload</button>
                       </div>
                     )}
                   </div>
@@ -2425,9 +2479,15 @@ function StageDetail({ pipeline, selected, config, onAction, onClose, alerts, on
                 <div className="relative rounded-2xl overflow-hidden"
                   style={{ boxShadow: `0 30px 80px ${withAlpha(badgeColor, 0.25)}` }}>
                   {url ? (
-                    <img src={url} alt={`Frame ${lightboxFrame+1}`}
-                      className="w-full h-full object-contain"
-                      style={{ maxHeight: '82vh', background: '#05070d' }} />
+                    (isVideo || f.media === 'video') ? (
+                      <video src={url} controls autoPlay loop playsInline
+                        className="w-full h-full object-contain"
+                        style={{ maxHeight: '82vh', background: '#05070d' }} />
+                    ) : (
+                      <img src={url} alt={`Frame ${lightboxFrame+1}`}
+                        className="w-full h-full object-contain"
+                        style={{ maxHeight: '82vh', background: '#05070d' }} />
+                    )
                   ) : (
                     <div className="flex items-center justify-center w-[640px] h-[800px] bg-[#05070d] text-[#7f8aa3]">
                       <ImageOff size={48} />
@@ -4189,12 +4249,13 @@ interface PipelineRow {
   prompt_counts: { pending: number; approved: number; rejected: number };
   folder_name: string | null;   // A10 — null on legacy pipelines (pre-A10),
                                 // they fall back to <brand><MMDDYYYY>
+  kind?: 'image' | 'video' | 'flow_image';   // pipeline type; absent on legacy rows → image
 }
 
 function PipelinesOverview({ onFocus, onReopen, onCreate, onDelete, onBackfill, liveIds }: {
   onFocus: (id: string) => void;
   onReopen: (id: string) => void;
-  onCreate: (name: string) => void;
+  onCreate: (name: string, kind: 'image' | 'flow_image' | 'video') => void;
   onDelete: (id: string, name: string) => void;
   onBackfill: (id: string, name: string) => void;
   liveIds: Set<string>;
@@ -4204,6 +4265,12 @@ function PipelinesOverview({ onFocus, onReopen, onCreate, onDelete, onBackfill, 
   const [err, setErr] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
   const [newName, setNewName] = useState('');
+  // Which kind of pipeline a "New …" button creates. 'image' = the previous
+  // image content pipeline (_gen_image / Post-Reel slots); 'flow_image' =
+  // Google Flow / Nano Banana 2K; 'video' = Flow / Veo clips.
+  const [newKind, setNewKind] = useState<'image' | 'flow_image' | 'video'>('flow_image');
+  const KIND_TONE: Record<string, string>  = { image: '#10b981', flow_image: '#00e5ff', video: '#ff6b35' };
+  const KIND_LABEL: Record<string, string> = { image: 'Image', flow_image: 'Flow Image', video: 'Flow Video' };
   // When set, the read-only saved-frames gallery is open for this pipeline.
   // Lets finished/cancelled pipelines (not in the live registry) be reviewed
   // without re-entering the live focused view.
@@ -4246,10 +4313,14 @@ function PipelinesOverview({ onFocus, onReopen, onCreate, onDelete, onBackfill, 
     });
   };
 
-  const total = rows.length;
-  const live = rows.filter(r => !r.cancelled && r.stage !== 'done').length;
-  const done = rows.filter(r => !r.cancelled && r.stage === 'done').length;
-  const cancelled = rows.filter(r => r.cancelled).length;
+  // The New Flow Image / New Flow Video buttons are create actions (not
+  // filters), so the list shows every pipeline. Per-card kind badges below
+  // let the user tell them apart at a glance.
+  const visibleRows = rows;
+  const total = visibleRows.length;
+  const live = visibleRows.filter(r => !r.cancelled && r.stage !== 'done').length;
+  const done = visibleRows.filter(r => !r.cancelled && r.stage === 'done').length;
+  const cancelled = visibleRows.filter(r => r.cancelled).length;
 
   return (
     <div className="h-full flex flex-col p-5 gap-4 overflow-hidden">
@@ -4270,43 +4341,53 @@ function PipelinesOverview({ onFocus, onReopen, onCreate, onDelete, onBackfill, 
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
                     const n = newName.trim();
-                    if (n) { onCreate(n); setCreating(false); setNewName(''); }
+                    if (n) { onCreate(n, newKind); setCreating(false); setNewName(''); }
                   }
                   if (e.key === 'Escape') { setCreating(false); setNewName(''); }
                 }}
-                placeholder="Pipeline name…"
+                placeholder={`${KIND_LABEL[newKind]} pipeline name…`}
                 style={{
-                  background: '#0a0f1c', border: '1px solid #10b981',
+                  background: '#0a0f1c',
+                  border: `1px solid ${KIND_TONE[newKind]}`,
                   borderRadius: 6, padding: '6px 10px',
-                  color: '#e6ebf5', fontSize: 12, outline: 'none', minWidth: 200,
+                  color: '#e6ebf5', fontSize: 12, outline: 'none', minWidth: 220,
                 }} />
               <button onClick={() => {
                 const n = newName.trim();
-                if (n) { onCreate(n); setCreating(false); setNewName(''); }
+                if (n) { onCreate(n, newKind); setCreating(false); setNewName(''); }
               }}
                 disabled={!newName.trim()}
                 className="px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors"
                 style={{
-                  background: newName.trim() ? '#10b981' : '#1a2333',
+                  background: newName.trim() ? KIND_TONE[newKind] : '#1a2333',
                   color: newName.trim() ? '#05130a' : '#53607a',
                   cursor: newName.trim() ? 'pointer' : 'not-allowed',
                   border: 'none',
-                }}>Create</button>
+                }}>Create {KIND_LABEL[newKind]}</button>
               <button onClick={() => { setCreating(false); setNewName(''); }}
                 className="text-[11px] text-text-dim hover:text-text px-2 py-1.5">
                 Cancel
               </button>
             </div>
           ) : (
-            <button onClick={() => setCreating(true)}
-              className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors"
-              style={{
-                background: 'rgba(16,185,129,0.12)',
-                color: '#10b981',
-                border: '1px solid rgba(16,185,129,0.4)',
-              }}>
-              + New Pipeline
-            </button>
+            <div className="flex items-center gap-2">
+              {/* Direct create actions — click to start that kind of pipeline
+                  (opens the name box). Image = previous content pipeline. */}
+              {[
+                { k: 'image',      label: 'New Image',       Icon: Image },
+                { k: 'flow_image', label: 'New Flow Image',  Icon: Image },
+                { k: 'video',      label: 'New Flow Video',  Icon: Workflow },
+              ].map(({ k, label, Icon }) => {
+                const tone = KIND_TONE[k];
+                return (
+                  <button key={k} onClick={() => { setNewKind(k as any); setCreating(true); }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] font-semibold transition-colors"
+                    style={{ background: withAlpha(tone, 0.12), color: tone, border: `1px solid ${withAlpha(tone, 0.4)}` }}>
+                    <Icon size={12} /> {label}
+                  </button>
+                );
+              })}
+            </div>
           )}
           <button onClick={fetchAll} disabled={loading}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-md text-[11px] text-text-dim hover:text-text border border-border-soft hover:border-border transition-colors">
@@ -4322,16 +4403,16 @@ function PipelinesOverview({ onFocus, onReopen, onCreate, onDelete, onBackfill, 
         </div>
       )}
 
-      {!loading && !err && rows.length === 0 && (
+      {!loading && !err && visibleRows.length === 0 && (
         <div className="flex-1 flex flex-col items-center justify-center text-text-dim text-[13px] gap-2">
           <Inbox size={32} strokeWidth={1.5} />
-          <div>No pipelines yet. Start one from the Pipeline tab.</div>
+          <div>No pipelines yet. Use <span style={{ color: '#00e5ff' }}>New Flow Image</span> or <span style={{ color: '#ff6b35' }}>New Flow Video</span> to start one.</div>
         </div>
       )}
 
       <div className="grid gap-3 overflow-y-auto pr-1"
            style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(280px, 1fr))' }}>
-        {rows.map((p) => {
+        {visibleRows.map((p) => {
           const tone = stageColor(p.stage, p.paused, p.cancelled);
           const isLive = liveIds.has(p.id);
           return (
@@ -4379,7 +4460,20 @@ function PipelinesOverview({ onFocus, onReopen, onCreate, onDelete, onBackfill, 
                 }}>
               <div className="flex items-start justify-between gap-2 mb-2 pr-9">
                 <div className="min-w-0">
-                  <div className="text-[13px] font-semibold text-text truncate">{p.name}</div>
+                  <div className="flex items-center gap-1.5">
+                    <div className="text-[13px] font-semibold text-text truncate">{p.name}</div>
+                    {(() => {
+                      const k = p.kind || 'image';
+                      const kt = k === 'video' ? '#ff6b35' : k === 'flow_image' ? '#00e5ff' : '#10b981';
+                      const kl = k === 'video' ? 'FLOW VIDEO' : k === 'flow_image' ? 'FLOW IMAGE' : 'IMAGE';
+                      return (
+                        <span className="px-1.5 py-0.5 rounded text-[8px] font-semibold tracking-wider shrink-0"
+                              style={{ background: withAlpha(kt, 0.12), color: kt, border: `1px solid ${withAlpha(kt, 0.35)}` }}>
+                          {kl}
+                        </span>
+                      );
+                    })()}
+                  </div>
                   <div className="text-[10px] text-text-dim font-mono truncate mt-0.5">{p.id}</div>
                 </div>
                 <span className="px-2 py-0.5 rounded-full text-[10px] font-mono uppercase tracking-wider shrink-0"
@@ -6539,12 +6633,1221 @@ function ClaudeOverlay({ claude, onClose, onRetry, onApprove, onSpeak }: {
   );
 }
 
+
+/* ══════════════════════════════════════════════════════════════════════
+   FLOW BACKFILL — paste a Google Flow project URL, pull every asset down
+   at upscaled size (stills 4K, clips 1080p), and browse the result as a
+   grid. Backed by flow_backfill.py via /api/flow/*.
+
+   The grid deliberately mirrors Flow's own tile layout — same aspect-
+   preserving tiles, same caption-under-tile — so a frame here can be
+   matched against the corresponding element in Flow by eye.
+
+   This renders identically in the Mac app: the .app loads this same
+   bundle over HTTP from whichever mother holds :8766, so there is no
+   separate app-side grid to keep in sync.
+   ══════════════════════════════════════════════════════════════════════ */
+/* ══════════════════════════════════════════════════════════════════════
+   Films — the cinematic-film skill as a LOTUS step (lotus_film.py, /api/film/*).
+   topic → beats (approve) → look stills + 30 s draft (approve) → your own voice
+   takes → final render (approve) → Publish queue. The scratch TTS voice is only
+   for timing; a film cannot reach Publish until every take is the user's voice.
+   ══════════════════════════════════════════════════════════════════════ */
+interface FilmTake { take: string; lines: number; state: 'missing' | 'scratch' | 'own' }
+interface Film {
+  slug: string; title: string; topic: string; stage: string; gate: string | null; running: boolean;
+  error: string | null; log: string[]; lint?: string[]; beats_md?: string; look_sheet?: string; draft?: string;
+  final?: string; takes?: FilmTake[]; recording_script?: string; folder: string; post_id?: number; voice: string | null; updated: string;
+}
+
+function FilmsView() {
+  const token = (() => { try { return localStorage.getItem('lotus_token') || ''; } catch { return ''; } })();
+  const auth = { Authorization: `Bearer ${token}` };
+  const [films, setFilms] = useState<Film[]>([]);
+  const [err, setErr] = useState('');
+  const [form, setForm] = useState({ topic: '', title: '', notes: '', lang: 'hi' });
+  const [notes, setNotes] = useState<Record<string, string>>({});
+  const [busy, setBusy] = useState<Record<string, boolean>>({});
+
+  const load = useCallback(async () => {
+    try {
+      const r = await fetch('/api/film/films', { headers: auth });
+      if (r.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
+      setFilms((await r.json()).films || []);
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+  useEffect(() => {
+    const first = setTimeout(load, 0);
+    const t = setInterval(load, 5000);
+    return () => { clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  const post = async (url: string, body: object, key: string) => {
+    setErr(''); setBusy(b => ({ ...b, [key]: true }));
+    try {
+      const r = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+      return true;
+    } catch (e) { setErr(`${key}: ${e instanceof Error ? e.message : String(e)}`); return false; }
+    finally { setBusy(b => ({ ...b, [key]: false })); load(); }
+  };
+  const file = (f: Film, rel: string) =>
+    `/api/film/${f.slug}/file?path=${encodeURIComponent(rel)}&token=${encodeURIComponent(token)}&v=${encodeURIComponent(f.updated)}`;
+
+  const panel = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+  const input = 'w-full rounded-lg px-3 py-2 text-[13px] text-slate-100 outline-none';
+  const inputStyle = { background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' };
+  const btn = (bg: string, fg = '#0b1020') => ({ background: bg, color: fg });
+  const gateLabel: Record<string, string> = { beats: 'Approve the beats', look: 'Approve the look', voice: 'Record your voice', final: 'Approve the final film' };
+  const approveLabel: Record<string, string> = { beats: 'Approve beats → build', look: 'Approve look → record voice', voice: 'Build with my voice', final: 'Send to Publish queue' };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1100px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Clapperboard size={20} color="#f97316" />
+          <h2 className="text-xl font-semibold text-white">Films</h2>
+          <span className="text-[11px] text-slate-500 ml-2">cinematic-film skill · 9:16 · 0 credits</span>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          A topic becomes a narrated cinematic Short. You approve the beats, then the look, then record <b className="text-slate-200">your own voice</b>;
+          the scratch voice is only for timing and never leaves this tab. The final film goes to the Publish queue for its own approval.
+        </p>
+
+        <div className="rounded-xl p-4 mb-5 grid gap-2" style={panel}>
+          <textarea value={form.topic} onChange={e => setForm({ ...form, topic: e.target.value })} rows={2}
+            placeholder="Topic, e.g. How the S-400 tracks a stealth fighter" className={input} style={inputStyle} />
+          <div className="flex gap-2">
+            <input value={form.title} onChange={e => setForm({ ...form, title: e.target.value })} placeholder="Short title (folder name), optional" className={input} style={inputStyle} />
+            <select value={form.lang} onChange={e => setForm({ ...form, lang: e.target.value })} className="rounded-lg px-2 text-[13px] text-slate-100" style={inputStyle}>
+              <option value="hi">Hindi</option><option value="en">English</option>
+            </select>
+          </div>
+          <input value={form.notes} onChange={e => setForm({ ...form, notes: e.target.value })} placeholder="Direction (angle, facts to include, length), optional" className={input} style={inputStyle} />
+          <div>
+            <button disabled={form.topic.trim().length < 3 || busy.new}
+              onClick={async () => { if (await post('/api/film/new', form, 'new')) setForm({ topic: '', title: '', notes: '', lang: form.lang }); }}
+              className="px-3 py-2 rounded-lg text-[12px] font-semibold disabled:opacity-40" style={btn('#f97316')}>Start film</button>
+          </div>
+        </div>
+        {err && <div className="text-[12px] text-red-300 mb-3">{err}</div>}
+        {films.length === 0 && <div className="text-[13px] text-slate-500">No films yet.</div>}
+
+        {films.map(f => (
+          <div key={f.slug} className="rounded-xl p-4 mb-4" style={panel}>
+            <div className="flex items-center gap-2 mb-1">
+              <span className="text-[15px] font-semibold text-white">{f.title}</span>
+              <span className="text-[11px] px-2 py-0.5 rounded-full" style={{ background: '#1e293b', color: f.error ? '#fca5a5' : f.running ? '#93c5fd' : '#fdba74' }}>
+                {f.error ? 'failed' : f.running ? `working: ${f.stage}` : f.gate ? gateLabel[f.gate] : f.stage === 'published_queue' ? `in Publish as #${f.post_id}` : f.stage}
+              </span>
+              <span className="text-[11px] text-slate-500 ml-auto truncate max-w-[45%]">{f.folder}</span>
+            </div>
+            {(f.running || f.error) && f.log?.length > 0 && (
+              <pre className="text-[11px] text-slate-400 whitespace-pre-wrap mb-2">{f.log.slice(-4).join('\n')}</pre>)}
+            {f.error && (
+              <div className="text-[12px] text-red-300 mb-2 whitespace-pre-wrap">{f.error.slice(0, 600)}
+                <button onClick={() => post(`/api/film/${f.slug}/retry`, {}, f.slug)} className="ml-3 px-2 py-0.5 rounded text-[11px]" style={btn('#334155', '#e2e8f0')}>Retry</button>
+              </div>)}
+
+            {!f.running && f.gate === 'beats' && f.beats_md && (
+              <pre className="text-[12px] text-slate-200 whitespace-pre-wrap max-h-[420px] overflow-y-auto rounded-lg p-3 mb-2" style={inputStyle}>{f.beats_md}</pre>)}
+            {!f.running && (f.gate === 'look' || f.gate === 'final') && (
+              <div className="flex gap-3 mb-2 items-start">
+                {f.look_sheet && <img src={file(f, f.look_sheet)} className="rounded-lg max-w-[62%]" alt="one still per line" />}
+                {(f.gate === 'final' ? f.final : f.draft) && (
+                  <video src={file(f, (f.gate === 'final' ? f.final : f.draft) as string)} controls preload="metadata" className="rounded-lg max-h-[520px]" />)}
+              </div>)}
+            {!f.running && f.gate === 'voice' && (
+              <div className="text-[12px] text-slate-300 mb-2">
+                Read <code>{f.recording_script}</code> in the film folder and save each take as <code>audio/takes/&lt;take&gt;.wav</code> (or .m4a / .mp3).
+                <table className="mt-2">
+                  <tbody>{(f.takes || []).map(t => (
+                    <tr key={t.take}><td className="pr-4 font-mono">{t.take}</td><td className="pr-4 text-slate-500">{t.lines} lines</td>
+                      <td style={{ color: t.state === 'own' ? '#86efac' : t.state === 'scratch' ? '#fbbf24' : '#fca5a5' }}>
+                        {t.state === 'own' ? 'your voice ✓' : t.state === 'scratch' ? 'still scratch' : 'missing'}</td></tr>))}</tbody>
+                </table>
+              </div>)}
+
+            {!f.running && !f.error && f.gate && (
+              <div className="flex gap-2 items-center mt-2">
+                <button disabled={busy[f.slug] || (f.gate === 'voice' && (f.takes || []).some(t => t.state !== 'own'))}
+                  onClick={() => post(`/api/film/${f.slug}/approve`, {}, f.slug)}
+                  className="px-3 py-1.5 rounded-lg text-[12px] font-semibold whitespace-nowrap disabled:opacity-40" style={btn('#22c55e', '#06210f')}>{approveLabel[f.gate]}</button>
+                {f.gate !== 'voice' && <>
+                  <input value={notes[f.slug] || ''} onChange={e => setNotes(n => ({ ...n, [f.slug]: e.target.value }))}
+                    placeholder={f.gate === 'beats' ? 'What to change in the script…' : 'What to change in the look…'} className={input} style={inputStyle} />
+                  <button disabled={!(notes[f.slug] || '').trim() || busy[f.slug]}
+                    onClick={async () => { if (await post(`/api/film/${f.slug}/revise`, { notes: notes[f.slug] }, f.slug)) setNotes(n => ({ ...n, [f.slug]: '' })); }}
+                    className="px-3 py-1.5 rounded-lg text-[12px] whitespace-nowrap disabled:opacity-40" style={btn('#334155', '#e2e8f0')}>Revise</button>
+                </>}
+              </div>)}
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   Publish — finished Shorts -> YouTube Shorts + Instagram Reel (vidIQ).
+   Backed by lotus_publish.py via /api/publish/* (bearer token). Everything
+   is reviewed here first; Approve sends it live (or schedules it) and is
+   the only thing that does. Posting through vidIQ costs no credits.
+   ══════════════════════════════════════════════════════════════════════ */
+interface PublishPost {
+  id: number; video_path: string; project: string; duration_s: number; width: number; height: number;
+  yt_title: string | null; yt_description: string | null; yt_tags: string[]; ig_caption: string | null;
+  yt_privacy: string | null; publish_at: string | null; status: string; post_id: string | null;
+  result: unknown; notes: string | null; error: string | null; created: string; approved_at: string | null;
+  published_at: string | null; yt_video_id: string | null; ig_media_id: string | null; stats: PublishStat[];
+}
+interface PublishStat { checkpoint_h: number; taken_at: string; summary: string | null; error: string | null;
+  youtube: unknown; instagram: unknown; }
+interface PublishSettings { stats_enabled: boolean; monthly_credit_cap: number; stats_after_hours: number[] }
+type PublishEdit = Partial<Pick<PublishPost, 'yt_title' | 'yt_description' | 'ig_caption' | 'yt_privacy' | 'publish_at'>> & { tags?: string };
+
+function PublishView() {
+  const token = (() => { try { return localStorage.getItem('lotus_token') || ''; } catch { return ''; } })();
+  const auth = { Authorization: `Bearer ${token}` };
+  const [posts, setPosts] = useState<PublishPost[]>([]);
+  const [filter, setFilter] = useState('review');
+  const [edits, setEdits] = useState<Record<number, PublishEdit>>({});
+  const [busy, setBusy] = useState<Record<number, boolean>>({});
+  const [confirmId, setConfirmId] = useState<number | null>(null);
+  const [video, setVideo] = useState('');
+  const [err, setErr] = useState('');
+  const [jobs, setJobs] = useState<Record<string, { state: string; error?: string }>>({});
+  const [pset, setPset] = useState<PublishSettings | null>(null);
+  const [usedMonth, setUsedMonth] = useState(0);
+  const [capDraft, setCapDraft] = useState('');
+
+  const load = useCallback(async () => {
+    try {
+      const [r, s] = await Promise.all([
+        fetch(`/api/publish/posts?status=${filter}`, { headers: auth }),
+        fetch('/api/publish/status', { headers: auth }),
+      ]);
+      if (r.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
+      setPosts((await r.json()).posts || []);
+      const sj = await s.json();
+      setJobs(sj.jobs || {}); setPset(sj.settings || null); setUsedMonth(sj.credits_used_month || 0);
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, token]);
+
+  useEffect(() => {
+    const first = setTimeout(load, 0);
+    const t = setInterval(load, 5000);
+    return () => { clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  const post = async (url: string, body: object) => {
+    const r = await fetch(url, { method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    return j;
+  };
+
+  const saveSettings = async (changes: Partial<PublishSettings>) => {
+    setErr('');
+    try { await post('/api/publish/settings', changes); setCapDraft(''); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    load();
+  };
+  const statsNow = async (p: PublishPost) => {
+    setErr('');
+    try { await post(`/api/publish/posts/${p.id}/stats`, { checkpoint_h: 0 }); } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    load();
+  };
+
+  const prepare = async () => {
+    setErr('');
+    try { await post('/api/publish/prepare', { video: video.trim() }); setVideo(''); setFilter('review'); }
+    catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    load();
+  };
+
+  const fieldsOf = (p: PublishPost) => {
+    const e = edits[p.id] || {};
+    const out: Record<string, unknown> = {};
+    for (const k of ['yt_title', 'yt_description', 'ig_caption', 'yt_privacy', 'publish_at'] as const)
+      if (e[k] !== undefined) out[k] = e[k] === '' && k === 'publish_at' ? null : e[k];
+    if (e.tags !== undefined) out.yt_tags = e.tags.split(',').map(t => t.trim()).filter(Boolean);
+    return out;
+  };
+
+  const act = async (p: PublishPost, action: 'update' | 'approve' | 'reject' | 'refresh') => {
+    setBusy(b => ({ ...b, [p.id]: true })); setErr('');
+    try {
+      await post(`/api/publish/posts/${p.id}/${action}`, action === 'update' || action === 'approve' ? fieldsOf(p) : {});
+      if (action !== 'refresh') setEdits(x => { const n = { ...x }; delete n[p.id]; return n; });
+    } catch (e) { setErr(`#${p.id}: ${e instanceof Error ? e.message : String(e)}`); }
+    finally { setBusy(b => ({ ...b, [p.id]: false })); setConfirmId(null); load(); }
+  };
+
+  const val = <K extends keyof PublishEdit>(p: PublishPost, k: K, fallback: string) =>
+    (edits[p.id]?.[k] as string | undefined) ?? fallback;
+  const set = (p: PublishPost, k: keyof PublishEdit, v: string) =>
+    setEdits(x => ({ ...x, [p.id]: { ...(x[p.id] || {}), [k]: v } }));
+
+  const panel = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+  const input = 'w-full rounded-lg px-3 py-2 text-[13px] text-slate-100 outline-none';
+  const inputStyle = { background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' };
+  const tone: Record<string, string> = { review: '#fbbf24', approved: '#60a5fa', publishing: '#60a5fa', scheduled: '#a78bfa',
+                                         published: '#10b981', failed: '#ef4444', rejected: '#64748b' };
+  const preparing = Object.entries(jobs).filter(([k, j]) => k.startsWith('prepare:') && j.state === 'running');
+  const toLocal = (iso: string | null) => iso ? iso.slice(0, 16) : '';
+  const fromLocal = (v: string) => {
+    if (!v) return '';
+    const off = -new Date(v).getTimezoneOffset(); const sign = off >= 0 ? '+' : '-';
+    const hh = String(Math.floor(Math.abs(off) / 60)).padStart(2, '0'); const mm = String(Math.abs(off) % 60).padStart(2, '0');
+    return `${v}:00${sign}${hh}:${mm}`;
+  };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1100px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Send size={20} color="#22c55e" />
+          <h2 className="text-xl font-semibold text-white">Publish</h2>
+          <span className="text-[11px] text-slate-500 ml-2">YouTube Shorts @techenginelab + Instagram Reel @techengine.lab · via vidIQ · 0 credits</span>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          Check the video and every word below. <b className="text-slate-200">Approve sends it live on both accounts</b> (or at the
+          scheduled time). Nothing is uploaded or posted before that click.
+        </p>
+
+        <div className="rounded-xl p-4 mb-5 flex gap-2 items-center" style={panel}>
+          <input value={video} onChange={e => setVideo(e.target.value)} placeholder="Path to the finished Short (.mp4 / .mov)"
+            className={input} style={inputStyle} />
+          <button disabled={!video.trim()} onClick={prepare}
+            className="px-3 py-2 rounded-lg text-[12px] font-semibold whitespace-nowrap disabled:opacity-40"
+            style={{ background: '#22c55e', color: '#06210f' }}>Prepare post</button>
+        </div>
+        {pset && (
+          <div className="rounded-xl p-3 mb-5 flex flex-wrap gap-4 items-center text-[12px] text-slate-300" style={panel}>
+            <label className="flex items-center gap-2 cursor-pointer">
+              <input type="checkbox" checked={pset.stats_enabled} onChange={e => saveSettings({ stats_enabled: e.target.checked })} />
+              Stats after {pset.stats_after_hours.map(h => h >= 48 ? `${h / 24} d` : `${h} h`).join(' + ')} <span className="text-slate-500">(10 credits per check)</span>
+            </label>
+            <span>vidIQ credits this month: <b style={{ color: usedMonth >= pset.monthly_credit_cap ? '#fca5a5' : '#86efac' }}>{usedMonth}</b> / {pset.monthly_credit_cap}</span>
+            <span className="flex items-center gap-1">cap
+              <input value={capDraft} onChange={e => setCapDraft(e.target.value.replace(/[^0-9]/g, ''))} placeholder={String(pset.monthly_credit_cap)}
+                className="w-16 rounded px-2 py-0.5 text-[12px]" style={inputStyle} />
+              {capDraft && <button onClick={() => saveSettings({ monthly_credit_cap: Number(capDraft) })} className="px-2 py-0.5 rounded" style={{ background: '#1e293b' }}>set</button>}
+            </span>
+            <span className="text-slate-500">Posting is free; stats 5 + 5, comment fetch 5, each reply 1.</span>
+          </div>
+        )}
+        {preparing.length > 0 && <div className="text-[12px] text-slate-400 mb-3">Writing title &amp; caption for {preparing.map(([k]) => k.slice(8)).join(', ')}…</div>}
+        {Object.entries(jobs).filter(([k, j]) => k.startsWith('prepare:') && j.state === 'error').map(([k, j]) => (
+          <div key={k} className="text-[12px] mb-2" style={{ color: '#fca5a5' }}>{k.slice(8)}: {j.error}</div>))}
+        {err && <div className="rounded-lg px-3 py-2 mb-4 text-[12px]" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{err}</div>}
+
+        <div className="flex items-center gap-2 mb-3">
+          {['review', 'scheduled', 'published', 'failed', 'rejected', 'all'].map(f => (
+            <button key={f} onClick={() => setFilter(f)} className="px-2.5 py-1 rounded-md text-[11.5px] capitalize"
+              style={{ background: filter === f ? '#22c55e22' : '#0b1020', color: filter === f ? '#86efac' : '#94a3b8',
+                       border: `1px solid ${filter === f ? '#22c55e55' : 'rgba(255,255,255,0.08)'}` }}>{f}</button>
+          ))}
+          <button onClick={load} title="Refresh" className="ml-auto px-2 py-1 rounded-md" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+            <RefreshCw size={13} />
+          </button>
+        </div>
+        {posts.length === 0 && <div className="text-[13px] text-slate-500 py-8 text-center">No {filter === 'all' ? '' : filter} posts.</div>}
+
+        <div className="space-y-4">
+          {posts.map(p => {
+            const editable = p.status === 'review';
+            const title = val(p, 'yt_title', p.yt_title || '');
+            return (
+              <div key={p.id} className="rounded-xl p-4 grid gap-4" style={{ ...panel, gridTemplateColumns: '240px 1fr' }}>
+                <div>
+                  <video src={`/api/publish/posts/${p.id}/video?token=${encodeURIComponent(token)}`} controls preload="metadata"
+                    className="w-[240px] rounded-lg" style={{ aspectRatio: '9 / 16', background: '#000' }} />
+                  <div className="text-[11px] text-slate-500 mt-2 break-all">{p.video_path}</div>
+                  <div className="text-[11px] text-slate-500">{p.duration_s?.toFixed(1)} s · {p.width}×{p.height}</div>
+                </div>
+                <div className="space-y-2.5">
+                  <div className="flex items-center gap-2">
+                    <span className="text-[12px] text-slate-400">#{p.id}</span>
+                    <span className="px-2 py-0.5 rounded text-[11px] font-semibold capitalize" style={{ background: `${tone[p.status] || '#64748b'}22`, color: tone[p.status] || '#94a3b8' }}>{p.status}</span>
+                    {p.approved_at && <span className="text-[11px] text-slate-500">approved {p.approved_at.slice(0, 16).replace('T', ' ')}</span>}
+                  </div>
+                  {p.notes && <div className="text-[12px] rounded-lg px-3 py-2" style={{ background: '#78350f44', color: '#fde68a' }}>Check: {p.notes}</div>}
+                  {p.error && <div className="text-[12px] rounded-lg px-3 py-2" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{p.error}</div>}
+
+                  <label className="block text-[11px] text-slate-400">YouTube title <span className="text-slate-600">({title.length}/100)</span>
+                    <input disabled={!editable} value={title} onChange={e => set(p, 'yt_title', e.target.value)} className={input} style={inputStyle} /></label>
+                  <label className="block text-[11px] text-slate-400">YouTube description
+                    <textarea disabled={!editable} rows={4} value={val(p, 'yt_description', p.yt_description || '')} onChange={e => set(p, 'yt_description', e.target.value)} className={input} style={inputStyle} /></label>
+                  <label className="block text-[11px] text-slate-400">YouTube tags (comma separated)
+                    <input disabled={!editable} value={val(p, 'tags', (p.yt_tags || []).join(', '))} onChange={e => set(p, 'tags', e.target.value)} className={input} style={inputStyle} /></label>
+                  <label className="block text-[11px] text-slate-400">Instagram caption <span className="text-slate-600">({val(p, 'ig_caption', p.ig_caption || '').length}/2200)</span>
+                    <textarea disabled={!editable} rows={5} value={val(p, 'ig_caption', p.ig_caption || '')} onChange={e => set(p, 'ig_caption', e.target.value)} className={input} style={inputStyle} /></label>
+                  <div className="flex gap-3">
+                    <label className="block text-[11px] text-slate-400">YouTube privacy
+                      <select disabled={!editable} value={val(p, 'yt_privacy', p.yt_privacy || '')} onChange={e => set(p, 'yt_privacy', e.target.value)} className={input} style={inputStyle}>
+                        <option value="">choose…</option><option value="public">public</option><option value="private">private</option><option value="unlisted">unlisted</option>
+                      </select></label>
+                    <label className="block text-[11px] text-slate-400">When (empty = the moment you approve)
+                      <input disabled={!editable} type="datetime-local" value={toLocal(edits[p.id]?.publish_at !== undefined ? (edits[p.id]?.publish_at || null) : p.publish_at)}
+                        onChange={e => set(p, 'publish_at', fromLocal(e.target.value))} className={input} style={inputStyle} /></label>
+                  </div>
+
+                  {editable && (
+                    <div className="flex gap-2 pt-1 items-center">
+                      {confirmId === p.id ? (<>
+                        <span className="text-[12px] text-amber-300">Post to YouTube + Instagram {val(p, 'publish_at', p.publish_at || '') ? 'at the scheduled time' : 'now'}?</span>
+                        <button disabled={busy[p.id]} onClick={() => act(p, 'approve')} className="px-3 py-1.5 rounded-lg text-[12px] font-bold" style={{ background: '#22c55e', color: '#06210f' }}>Yes, go live</button>
+                        <button onClick={() => setConfirmId(null)} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#cbd5e1' }}>Cancel</button>
+                      </>) : (<>
+                        <button disabled={busy[p.id]} onClick={() => setConfirmId(p.id)} className="px-3 py-1.5 rounded-lg text-[12px] font-bold disabled:opacity-40" style={{ background: '#22c55e', color: '#06210f' }}>Approve &amp; publish</button>
+                        {edits[p.id] && <button disabled={busy[p.id]} onClick={() => act(p, 'update')} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#cbd5e1' }}>Save edits</button>}
+                        <button disabled={busy[p.id]} onClick={() => act(p, 'reject')} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#fca5a5' }}>Reject</button>
+                      </>)}
+                    </div>
+                  )}
+                  {['publishing', 'scheduled', 'published', 'failed'].includes(p.status) && p.post_id && (
+                    <button disabled={busy[p.id]} onClick={() => act(p, 'refresh')} className="px-3 py-1.5 rounded-lg text-[12px]" style={{ background: '#1e293b', color: '#cbd5e1' }}>Check status</button>
+                  )}
+                  {p.status === 'published' && (
+                    <div className="rounded-lg p-3 space-y-2" style={{ background: '#0b1020', border: '1px solid rgba(255,255,255,0.06)' }}>
+                      <div className="flex items-center gap-2 text-[12px] text-slate-300">
+                        <b>Performance</b>
+                        {p.yt_video_id && <a className="underline text-slate-400" href={`https://youtube.com/shorts/${p.yt_video_id}`} target="_blank" rel="noreferrer">YouTube</a>}
+                        {p.published_at && <span className="text-slate-500">live since {p.published_at.slice(0, 16).replace('T', ' ')} UTC</span>}
+                        <button disabled={jobs[`stats:${p.id}`]?.state === 'running'} onClick={() => statsNow(p)} className="ml-auto px-2 py-1 rounded text-[11px] disabled:opacity-40" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+                          {jobs[`stats:${p.id}`]?.state === 'running' ? 'Checking…' : 'Check now (10 credits)'}</button>
+                      </div>
+                      {(p.stats || []).length === 0 && <div className="text-[11px] text-slate-500">No checks yet{pset?.stats_enabled ? ' — first one at 24 h.' : ' — stats are off (tick the box above).'}</div>}
+                      {(p.stats || []).map(st => (
+                        <div key={st.checkpoint_h} className="text-[12px]">
+                          <div className="text-slate-400">{st.checkpoint_h === 0 ? 'manual check' : st.checkpoint_h >= 48 ? `${st.checkpoint_h / 24} days` : `${st.checkpoint_h} hours`} · {st.taken_at.slice(0, 16).replace('T', ' ')}</div>
+                          {st.summary && <div className="whitespace-pre-wrap text-slate-200">{st.summary}</div>}
+                          {st.error && <div style={{ color: '#fca5a5' }}>{st.error}</div>}
+                        </div>))}
+                    </div>
+                  )}
+                  {p.result != null && !editable && (
+                    <details className="text-[11px] text-slate-500"><summary>vidIQ response</summary>
+                      <pre className="whitespace-pre-wrap break-all">{JSON.stringify(p.result, null, 1)}</pre></details>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* ══════════════════════════════════════════════════════════════════════
+   Social — Instagram / YouTube comment-reply review queue + audits.
+   Backed by lotus_social.py via /api/social/* (bearer token). LOTUS only
+   drafts; a reply is posted when, and only when, Approve is clicked here.
+   ══════════════════════════════════════════════════════════════════════ */
+interface SocialDraft {
+  id: number; platform: 'instagram' | 'youtube'; media_id: string; media_title: string;
+  comment_id: string; author: string; comment_text: string; comment_ts: string;
+  draft: string | null; status: string; reply_id: string | null; error: string | null;
+}
+interface SocialStatus {
+  mcp: Record<string, { ready: boolean; missing: string[]; via?: string }>;
+  llm: string;
+  jobs: Record<string, { kind: string; state: string; error?: string;
+    result?: { new_comments?: number; drafted?: number; skipped?: number; platform: string; path: string; report?: string } }>;
+}
+
+function SocialView() {
+  const token = (() => { try { return localStorage.getItem('lotus_token') || ''; } catch { return ''; } })();
+  const auth = { Authorization: `Bearer ${token}` };
+  const [status, setStatus] = useState<SocialStatus | null>(null);
+  const [drafts, setDrafts] = useState<SocialDraft[]>([]);
+  const [filter, setFilter] = useState('pending');
+  const [edits, setEdits] = useState<Record<number, string>>({});
+  const [busy, setBusy] = useState<Record<number, boolean>>({});
+  const [err, setErr] = useState('');
+  const [report, setReport] = useState<{ platform: string; path: string; report: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      const [s, d] = await Promise.all([
+        fetch('/api/social/status', { headers: auth }),
+        fetch(`/api/social/drafts?status=${filter}`, { headers: auth }),
+      ]);
+      if (s.status === 401) { setErr('Not authorized — open the dashboard with ?token=…'); return; }
+      const sj: SocialStatus = await s.json();
+      setStatus(sj);
+      setDrafts((await d.json()).drafts || []);
+      for (const [k, j] of Object.entries(sj.jobs || {}))
+        if (k.startsWith('audit:') && j.state === 'done' && j.result?.report)
+          setReport({ platform: j.result.platform, path: j.result.path, report: j.result.report });
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [filter, token]);
+
+  useEffect(() => {
+    const first = setTimeout(load, 0);
+    const t = setInterval(load, 5000);
+    return () => { clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  useEffect(() => {        // show the newest saved audit report on open
+    fetch('/api/social/audit/latest?platform=youtube', { headers: auth })
+      .then(r => r.ok ? r.json() : null)
+      .then(j => { if (j?.report) setReport(prev => prev ?? { platform: j.platform, path: j.path, report: j.report }); })
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [token]);
+
+  const start = async (kind: 'fetch' | 'audit', platform: string) => {
+    setErr('');
+    const r = await fetch(`/api/social/${kind}`, {
+      method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ platform }),
+    });
+    const j = await r.json();
+    if (!r.ok) setErr(j.missing ? `${j.error}: ${j.missing.join('; ')}` : (j.error || `HTTP ${r.status}`));
+    load();
+  };
+
+  const decide = async (d: SocialDraft, action: 'approve' | 'reject') => {
+    setBusy(b => ({ ...b, [d.id]: true })); setErr('');
+    try {
+      const body = action === 'approve' && edits[d.id] !== undefined ? { text: edits[d.id] } : {};
+      const r = await fetch(`/api/social/drafts/${d.id}/${action}`, {
+        method: 'POST', headers: { ...auth, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const j = await r.json();
+      if (!r.ok) setErr(`#${d.id}: ${j.error || r.status}`);
+    } finally { setBusy(b => ({ ...b, [d.id]: false })); load(); }
+  };
+
+  const tone = (p: string) => p === 'instagram' ? '#e1306c' : '#ff0000';
+  const panel = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1100px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <MessageSquareReply size={20} color="#e1306c" />
+          <h2 className="text-xl font-semibold text-white">Social</h2>
+          {status && <span className="text-[11px] text-slate-500 ml-2">brain: {status.llm}</span>}
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          LOTUS drafts replies to new comments. <b className="text-slate-200">Nothing is posted until you click Approve.</b> Edit a
+          draft before approving; drafts with a <code>[PLACEHOLDER]</code> need a fact only you know.
+        </p>
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3 mb-5">
+          {(['instagram', 'youtube'] as const).map(p => {
+            const st = status?.mcp?.[p];
+            const job = (k: string) => status?.jobs?.[`${k}:${p}`];
+            const running = (k: string) => job(k)?.state === 'running';
+            return (
+              <div key={p} className="rounded-xl p-4" style={panel}>
+                <div className="flex items-center gap-2 mb-2">
+                  <span className="w-2 h-2 rounded-full" style={{ background: st?.ready ? '#10b981' : '#64748b' }} />
+                  <span className="text-[14px] font-semibold text-white">{p === 'youtube' ? 'YouTube' : 'Instagram'}</span>
+                  <span className="text-[11px] text-slate-500">{st?.via === 'vidiq' ? 'via vidIQ · fetch 5 · reply 1 · audit 10 credits' : st?.ready ? 'connected' : 'not set up'}</span>
+                </div>
+                {st && !st.ready && (
+                  <ul className="text-[11px] text-slate-500 mb-2 list-disc pl-4">
+                    {st.missing.map(m => <li key={m} className="break-all">{m}</li>)}
+                  </ul>
+                )}
+                <div className="flex gap-2 flex-wrap">
+                  <button disabled={!st?.ready || running('fetch')} onClick={() => start('fetch', p)}
+                    className="px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
+                    style={{ background: tone(p), color: '#fff' }}>
+                    {running('fetch') ? 'Drafting…' : 'Draft replies'}
+                  </button>
+                  <button disabled={!st?.ready || running('audit')} onClick={() => start('audit', p)}
+                    className="px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
+                    style={{ background: '#1e293b', color: '#cbd5e1' }}>
+                    {running('audit') ? 'Auditing…' : st?.via === 'vidiq' ? 'Run audit (10 credits)' : 'Run audit'}
+                  </button>
+                </div>
+                {(['fetch', 'audit'] as const).map(k => job(k)?.state === 'error' && (
+                  <div key={k} className="text-[11px] mt-2" style={{ color: '#fca5a5' }}>{k}: {job(k)?.error}</div>
+                ))}
+                {job('fetch')?.state === 'done' && job('fetch')?.result && (
+                  <div className="text-[11px] text-slate-500 mt-2">
+                    last run: {job('fetch')?.result?.new_comments ?? 0} new · {job('fetch')?.result?.drafted ?? 0} drafted · {job('fetch')?.result?.skipped ?? 0} skipped
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {err && <div className="rounded-lg px-3 py-2 mb-4 text-[12px]" style={{ background: '#7f1d1d55', color: '#fecaca' }}>{err}</div>}
+
+        {report && (
+          <div className="rounded-xl p-4 mb-5" style={panel}>
+            <div className="flex items-center gap-2 mb-2">
+              <FileText size={15} color="#a78bfa" />
+              <span className="text-[14px] font-semibold text-white capitalize">{report.platform} audit</span>
+              <span className="text-[11px] text-slate-500 ml-2 truncate">{report.path}</span>
+              <button onClick={() => setReport(null)} className="ml-auto text-slate-500"><X size={14} /></button>
+            </div>
+            <pre className="text-[12.5px] text-slate-300 whitespace-pre-wrap font-sans">{report.report}</pre>
+          </div>
+        )}
+
+        <div className="flex items-center gap-2 mb-3">
+          {['pending', 'posted', 'skipped', 'rejected', 'failed', 'all'].map(f => (
+            <button key={f} onClick={() => setFilter(f)}
+              className="px-2.5 py-1 rounded-md text-[11.5px] capitalize"
+              style={{ background: filter === f ? '#e1306c22' : '#0b1020', color: filter === f ? '#f9a8d4' : '#94a3b8',
+                       border: `1px solid ${filter === f ? '#e1306c55' : 'rgba(255,255,255,0.08)'}` }}>
+              {f}
+            </button>
+          ))}
+          <button onClick={load} title="Refresh" className="ml-auto px-2 py-1 rounded-md" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+            <RefreshCw size={13} />
+          </button>
+        </div>
+
+        {drafts.length === 0 && <div className="text-[13px] text-slate-500 py-8 text-center">No {filter === 'all' ? '' : filter} drafts.</div>}
+        <div className="space-y-3">
+          {drafts.map(d => {
+            const text = edits[d.id] ?? d.draft ?? '';
+            const actionable = ['pending', 'failed', 'skipped'].includes(d.status);
+            const hasPlaceholder = /\[[A-Z][A-Z0-9 _/-]{1,40}\]/.test(text);
+            return (
+              <div key={d.id} className="rounded-xl p-4" style={panel}>
+                <div className="flex items-center gap-2 text-[11px] text-slate-500 mb-1">
+                  <span className="font-semibold capitalize" style={{ color: tone(d.platform) }}>{d.platform}</span>
+                  <span className="truncate max-w-[420px]" title={d.media_title}>· {d.media_title || d.media_id}</span>
+                  <span className="ml-auto">#{d.id} · {d.status}</span>
+                </div>
+                <div className="text-[13px] text-slate-200 mb-2">
+                  <span className="text-slate-400">@{d.author}:</span> {d.comment_text}
+                </div>
+                {actionable ? (
+                  <textarea value={text} rows={2}
+                    onChange={e => setEdits(x => ({ ...x, [d.id]: e.target.value }))}
+                    placeholder="Write a reply…"
+                    className="w-full px-3 py-2 rounded-lg text-[13px] text-slate-100 outline-none resize-y"
+                    style={{ background: '#0b1020', border: `1px solid ${hasPlaceholder ? '#f59e0b88' : 'rgba(255,255,255,0.1)'}` }} />
+                ) : (
+                  d.draft && <div className="text-[13px] text-emerald-300/90 pl-3 border-l-2 border-emerald-500/40">{d.draft}</div>
+                )}
+                {d.error && <div className="text-[11px] mt-1" style={{ color: d.status === 'failed' ? '#fca5a5' : '#fbbf24' }}>{d.error}</div>}
+                {actionable && (
+                  <div className="flex gap-2 mt-2">
+                    <button disabled={busy[d.id] || !text.trim() || hasPlaceholder} onClick={() => decide(d, 'approve')}
+                      title={hasPlaceholder ? 'Fill the [PLACEHOLDER] first' : 'Post this reply'}
+                      className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] font-semibold disabled:opacity-40"
+                      style={{ background: '#10b981', color: '#04120c' }}>
+                      <Send size={13} /> {busy[d.id] ? 'Posting…' : 'Approve & post'}
+                    </button>
+                    {d.status !== 'skipped' && (
+                      <button disabled={busy[d.id]} onClick={() => decide(d, 'reject')}
+                        className="flex items-center gap-1 px-3 py-1.5 rounded-lg text-[12px] disabled:opacity-40"
+                        style={{ background: '#1e293b', color: '#cbd5e1' }}>
+                        <X size={13} /> Reject
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+      </div>
+    </div>
+  );
+}
+
+interface FlowAsset { name: string; caption?: string; kind: 'image' | 'video'; section: string; size: number; url: string }
+interface FlowJob {
+  running: boolean; url: string; folder: string; dest: string; phase: string;
+  cancelled?: boolean; found_images?: number; found_videos?: number;
+  total: number; saved: number; skipped: number; failed: number;
+  last: string; error: string; started_at: string; finished_at: string;
+}
+
+// ── Ads: video ad creatives from a brief (lotus_ads.py + lotus-ads/ Remotion template) ──
+type AdItem = {
+  name: string; variant: string; format: string; url: string; poster_url: string;
+  placements: string[]; loudness: { lufs: number; true_peak: number };
+  qc: { width: number; height: number; duration: number; size_mb: number; issues: string[] };
+};
+type AdTemplate = {
+  id: string; name: string; bestFor: string; look: string; variants: number; formats: string[];
+  brand: { name: string; primary: string; accent: string };
+  demo: null | { url: string; poster_url: string; review_url: string; count: number };
+};
+type AdBrief = {
+  brief: string; id: string; project: string; brand: string; template: string; variants: string[]; formats: string[];
+  scenes: number; render: null | { rendered: string; lint: string[]; failed: string[]; ads: AdItem[]; review_url: string };
+};
+type AdsJob = {
+  running: boolean; brief: string; phase: string; total: number; rendered: number; current: string;
+  pct: number; last: string; lint: string[]; error: string;
+};
+
+function AdsView() {
+  const [briefs, setBriefs] = useState<AdBrief[]>([]);
+  const [job, setJob] = useState<AdsJob | null>(null);
+  const [sel, setSel] = useState('');
+  const [fmt, setFmt] = useState('all');
+  const [err, setErr] = useState('');
+  const wasRunning = useRef(false);
+  const [templates, setTemplates] = useState<AdTemplate[]>([]);
+  const [useTpl, setUseTpl] = useState<string | null>(null);
+  const [proj, setProj] = useState('');
+  const [brandName, setBrandName] = useState('');
+  // Review pages open in-app: the Electron shell sends target=_blank links to the
+  // system browser, which has no lotus_session cookie, so /projects/ answers 401 there.
+  const [review, setReview] = useState<{ url: string; title: string } | null>(null);
+
+  const load = useCallback(async () => {
+    try {
+      fetch('/api/ads/templates').then(r => r.json()).then(j => { if (Array.isArray(j.templates)) setTemplates(j.templates); }).catch(() => {});
+      const r = await fetch('/api/ads/briefs');
+      const j = await r.json();
+      if (Array.isArray(j.briefs)) {
+        setBriefs(j.briefs);
+        setSel(s => s || j.briefs[0]?.brief || '');
+      }
+      if (j.job) setJob(j.job);
+    } catch { /* mother may be restarting */ }
+  }, []);
+
+  useEffect(() => {
+    let stop = false;
+    const first = setTimeout(load, 0);
+    const t = setInterval(async () => {
+      try {
+        const r = await fetch('/api/ads/status');
+        const j: AdsJob = await r.json();
+        if (stop) return;
+        setJob(j);
+        // Reload the briefs (and their renders) when a job finishes.
+        if (wasRunning.current && !j.running) load();
+        wasRunning.current = j.running;
+      } catch { /* non-fatal */ }
+    }, 2000);
+    return () => { stop = true; clearTimeout(first); clearInterval(t); };
+  }, [load]);
+
+  const render = async (b: AdBrief) => {
+    setErr('');
+    try {
+      const r = await fetch('/api/ads/render', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ brief: b.brief }),
+      });
+      const j = await r.json();
+      if (!r.ok) setErr(j.error || `HTTP ${r.status}`);
+      else { setJob(j); wasRunning.current = true; }
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+  };
+
+  const createFromTemplate = async (id: string) => {
+    setErr('');
+    try {
+      const r = await fetch('/api/ads/new', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ template: id, project: proj, brand: brandName }),
+      });
+      const j = await r.json();
+      if (!r.ok) { setErr(j.error || `HTTP ${r.status}`); return; }
+      setUseTpl(null); setBrandName('');
+      setSel(j.brief);
+      await load();
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+  };
+
+  const cur = briefs.find(b => b.brief === sel);
+  const ads = (cur?.render?.ads || []).filter(a => fmt === 'all' || a.format === fmt);
+  // A finished job is 100%; mid-render, count done ads plus the share of the one in progress.
+  const pct = !job || !job.total ? 0 : job.phase === 'done' ? 100
+    : Math.min(99, Math.round(((job.rendered + (job.rendered < job.total ? (job.pct || 0) / 100 : 0)) / job.total) * 100));
+  const box = { background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' };
+
+  return (
+    <div className="h-full overflow-y-auto px-6 py-6">
+      <div className="max-w-[1600px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Megaphone size={20} color="#facc15" />
+          <h2 className="text-xl font-semibold text-white">Ads</h2>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          One brief → every hook variant in 9:16, 4:5, 1:1 and 16:9, loudness-normalised to −14 LUFS and checked.
+          Briefs live in <code className="text-slate-300">&lt;project&gt;/Ads/&lt;id&gt;.json</code> and use that project's clips.
+        </p>
+
+        <div className="text-[12px] uppercase tracking-wider text-slate-500 mb-2">Templates</div>
+        <div className="grid gap-3 mb-6" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(230px, 1fr))' }}>
+          {templates.map(t => (
+            <div key={t.id} className="rounded-xl overflow-hidden flex flex-col" style={box}>
+              {t.demo ? (
+                <video src={t.demo.url} poster={t.demo.poster_url} muted loop playsInline preload="none"
+                  onMouseEnter={e => { e.currentTarget.play().catch(() => {}); }}
+                  onMouseLeave={e => { e.currentTarget.pause(); }}
+                  className="block w-full bg-black" style={{ aspectRatio: '9 / 12', objectFit: 'cover' }} />
+              ) : (
+                <div className="w-full flex items-center justify-center text-[12px] text-white/70"
+                  style={{ aspectRatio: '9 / 12', background: `linear-gradient(160deg, ${t.brand.primary}, #000)` }}>demo not rendered</div>
+              )}
+              <div className="p-3 flex flex-col gap-1 flex-1">
+                <div className="flex items-center gap-2">
+                  <span className="w-3 h-3 rounded-full" style={{ background: t.brand.primary, outline: '1px solid #ffffff33' }} />
+                  <span className="w-3 h-3 rounded-full" style={{ background: t.brand.accent }} />
+                  <span className="text-[14px] font-semibold text-white">{t.name}</span>
+                </div>
+                <div className="text-[12px] text-slate-400">{t.bestFor}</div>
+                <div className="text-[11px] text-slate-500">{t.look}</div>
+                {useTpl === t.id ? (
+                  <div className="mt-2 flex flex-col gap-2">
+                    <input value={brandName} onChange={e => setBrandName(e.target.value)} placeholder="Client brand name"
+                      className="px-2 py-1.5 rounded-md text-[12px] text-white" style={{ background: '#1e293b' }} />
+                    <input value={proj} onChange={e => setProj(e.target.value)} placeholder="LOTUS project folder"
+                      className="px-2 py-1.5 rounded-md text-[12px] text-white" style={{ background: '#1e293b' }} />
+                    <div className="flex gap-2">
+                      <button onClick={() => createFromTemplate(t.id)} disabled={!proj.trim()}
+                        className="flex-1 px-3 py-1.5 rounded-md text-[12px] font-semibold disabled:opacity-40"
+                        style={{ background: '#facc15', color: '#0b1020' }}>Create brief</button>
+                      <button onClick={() => setUseTpl(null)} className="px-3 py-1.5 rounded-md text-[12px] text-slate-300"
+                        style={{ background: '#1e293b' }}>Cancel</button>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="mt-auto pt-2 flex items-center gap-3">
+                    <button onClick={() => { setUseTpl(t.id); setErr(''); }}
+                      className="px-3 py-1.5 rounded-md text-[12px] font-semibold"
+                      style={{ background: '#facc15', color: '#0b1020' }}>Use template</button>
+                    {t.demo && <button onClick={() => setReview({ url: t.demo!.review_url, title: `${t.name} — demo ads` })}
+                      className="text-[12px] text-amber-300 hover:underline">{t.demo.count} demo ads ↗</button>}
+                  </div>
+                )}
+              </div>
+            </div>
+          ))}
+        </div>
+
+        <div className="text-[12px] uppercase tracking-wider text-slate-500 mb-2">Briefs</div>
+        {briefs.length === 0 ? (
+          <div className="rounded-xl p-6 text-[13px] text-slate-400" style={box}>
+            No briefs yet. Add one at <code className="text-slate-300">&lt;projects root&gt;/&lt;project&gt;/Ads/&lt;id&gt;.json</code>
+            {' '}(see <code className="text-slate-300">lotus-ads/README.md</code>).
+          </div>
+        ) : (
+          <div className="flex flex-wrap gap-3 mb-5">
+            {briefs.map(b => {
+              const on = b.brief === sel;
+              const running = job?.running && job.brief === b.brief;
+              return (
+                <div key={b.brief} onClick={() => setSel(b.brief)}
+                  className="rounded-xl p-4 cursor-pointer min-w-[280px] flex-1 max-w-[420px]"
+                  style={{ ...box, boxShadow: on ? 'inset 0 0 0 1px #facc1588' : undefined }}>
+                  <div className="flex items-start justify-between gap-3">
+                    <div>
+                      <div className="text-[15px] font-semibold text-white">{b.brand || b.id}</div>
+                      <div className="text-[12px] text-slate-400">{b.project} · {b.scenes} shots · <span className="text-amber-300/80">{templates.find(t => t.id === b.template)?.name || b.template}</span></div>
+                      <div className="text-[12px] text-slate-500 mt-1">
+                        {b.variants.length} hook{b.variants.length === 1 ? '' : 's'} × {b.formats.length} formats = {b.variants.length * b.formats.length} ads
+                      </div>
+                      <div className="text-[11px] text-slate-500 mt-1">
+                        {b.render ? `last render ${b.render.rendered.replace('T', ' ')}` : 'not rendered yet'}
+                      </div>
+                    </div>
+                    {running ? (
+                      <button onClick={async (e) => { e.stopPropagation(); await fetch('/api/ads/cancel', { method: 'POST' }); }}
+                        className="px-4 py-2 rounded-lg text-[13px] font-semibold"
+                        style={{ background: '#7f1d1d', color: '#fecaca' }}>Stop</button>
+                    ) : (
+                      <button onClick={(e) => { e.stopPropagation(); render(b); }} disabled={!!job?.running}
+                        className="px-4 py-2 rounded-lg text-[13px] font-semibold disabled:opacity-40"
+                        style={{ background: '#facc15', color: '#0b1020' }}>
+                        {b.render ? 'Re-render' : 'Render'}
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        {err && <div className="mb-4 text-[13px] text-red-300">{err}</div>}
+
+        {job && (job.running || (job.brief === sel && job.phase !== 'idle')) && (
+          <div className="rounded-xl p-4 mb-5" style={box}>
+            <div className="flex justify-between text-[12px] text-slate-300 mb-2">
+              <span>{job.phase === 'done' ? 'Done — ads ready' : job.phase}{job.running && job.current ? ` · ${job.current}` : ''}</span>
+              <span>{job.rendered}/{job.total || '?'} ads · {pct}%</span>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: '#1e293b' }}>
+              <div className="h-full transition-all" style={{ width: `${pct}%`, background: '#facc15' }} />
+            </div>
+            {job.error && <div className="mt-2 text-[12px] text-red-300">{job.error}</div>}
+            {job.running && job.last && <div className="mt-2 text-[11px] text-slate-500 truncate">{job.last}</div>}
+          </div>
+        )}
+
+        {cur?.render && (
+          <>
+            <div className="flex flex-wrap items-center gap-2 mb-3">
+              {['all', ...cur.formats].map(f => (
+                <button key={f} onClick={() => setFmt(f)}
+                  className="px-3 py-1 rounded-full text-[12px]"
+                  style={{ background: fmt === f ? '#facc15' : '#1e293b', color: fmt === f ? '#0b1020' : '#cbd5e1' }}>
+                  {f === 'all' ? 'All' : f.replace('x', ':')}
+                </button>
+              ))}
+              <button onClick={() => setReview({ url: cur.render!.review_url, title: `${cur.brand || cur.id} — review` })}
+                className="ml-auto text-[12px] text-amber-300 hover:underline">Open review page ↗</button>
+            </div>
+            {(cur.render.lint.length > 0 || cur.render.failed.length > 0) && (
+              <div className="rounded-xl p-3 mb-4 text-[12px] text-amber-200" style={box}>
+                {cur.render.lint.map((l, i) => <div key={i}>⚠ {l}</div>)}
+                {cur.render.failed.map((f, i) => <div key={`f${i}`} className="text-red-300">✕ {f} failed to render</div>)}
+              </div>
+            )}
+            <div className="flex flex-wrap gap-5 items-start">
+              {ads.map(a => {
+                const w = a.format === '16x9' ? 480 : a.format === '1x1' ? 300 : a.format === '4x5' ? 288 : 236;
+                const bad = a.qc.issues.length > 0 || Math.abs(a.loudness.lufs + 14) > 1;
+                return (
+                  <figure key={a.name} className="rounded-xl p-2.5 m-0" style={box}>
+                    <video src={a.url} poster={a.poster_url} controls preload="none" playsInline
+                      className="block rounded-lg bg-black" style={{ width: w }} />
+                    <figcaption className="mt-2 text-[12px] text-slate-400" style={{ width: w }}>
+                      <div className="text-slate-200"><b>{a.variant}</b> · {a.format.replace('x', ':')}</div>
+                      <div>{a.qc.width}×{a.qc.height} · {a.qc.duration}s · {a.loudness.lufs.toFixed(1)} LUFS · {a.qc.size_mb} MB</div>
+                      <div className="text-emerald-400/80">{a.placements.join(' · ')}</div>
+                      {bad && <div className="text-red-300">{a.qc.issues.join('; ') || 'loudness off target'}</div>}
+                    </figcaption>
+                  </figure>
+                );
+              })}
+            </div>
+          </>
+        )}
+      </div>
+      {review && (
+        <div className="fixed inset-0 z-50 flex flex-col" style={{ background: 'rgba(3,6,14,.92)' }}
+          onClick={() => setReview(null)}>
+          <div className="flex items-center gap-3 px-5 py-3" onClick={e => e.stopPropagation()}>
+            <span className="text-[14px] font-semibold text-white">{review.title}</span>
+            <button onClick={() => setReview(null)} className="ml-auto px-3 py-1.5 rounded-md text-[12px] font-semibold"
+              style={{ background: '#facc15', color: '#0b1020' }}>Close</button>
+          </div>
+          <iframe src={review.url} title={review.title} className="flex-1 mx-5 mb-5 rounded-xl bg-white"
+            onClick={e => e.stopPropagation()} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function FlowBackfillView() {
+  const [url, setUrl] = useState('');
+  const [dest, setDest] = useState('');
+  const [job, setJob] = useState<FlowJob | null>(null);
+  const [assets, setAssets] = useState<FlowAsset[]>([]);
+  const [folder, setFolder] = useState('');
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+  const [filter, setFilter] = useState<'all' | 'image' | 'video'>('all');
+  const [zoom, setZoom] = useState(240);
+  const [lightbox, setLightbox] = useState<FlowAsset | null>(null);
+  const didInitialLoad = useRef(false);
+  const [folders, setFolders] = useState<{folder: string; images: number; videos: number}[]>([]);
+
+  const loadFolders = useCallback(async () => {
+    try {
+      const r = await fetch('/api/flow/folders');
+      const j = await r.json();
+      if (Array.isArray(j.folders)) setFolders(j.folders);
+    } catch { /* non-fatal */ }
+  }, []);
+
+  const loadAssets = useCallback(async (f?: string) => {
+    try {
+      const q = f || folder;
+      const r = await fetch(`/api/flow/assets${q ? `?folder=${encodeURIComponent(q)}` : ''}`);
+      const j = await r.json();
+      if (j.assets) { setAssets(j.assets); if (j.folder) setFolder(j.folder); }
+    } catch { /* non-fatal — the grid just stays as-is */ }
+  }, [folder]);
+
+  // Poll job status while a run is live; refresh the grid as files land.
+  useEffect(() => {
+    let stop = false;
+    const tick = async () => {
+      try {
+        const r = await fetch('/api/flow/status');
+        const j: FlowJob = await r.json();
+        if (stop) return;
+        setJob(j);
+        if (j.folder && j.folder !== folder) setFolder(j.folder);
+        // Always load on the first tick: with no live job the server falls
+        // back to the most recent backfill folder, so opening this tab cold
+        // still shows the last run's grid instead of an empty panel.
+        if (j.running || j.phase === 'done' || !didInitialLoad.current) {
+          const first = !didInitialLoad.current;
+          didInitialLoad.current = true;
+          await loadAssets(j.folder || undefined);
+          if (first || j.phase === 'done') await loadFolders();
+        }
+      } catch { /* mother may be restarting */ }
+    };
+    tick();
+    const t = setInterval(tick, 3000);
+    return () => { stop = true; clearInterval(t); };
+  }, [folder, loadAssets, loadFolders]);
+
+  const start = async () => {
+    setErr(''); setBusy(true);
+    try {
+      const r = await fetch('/api/flow/backfill', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ url: url.trim(), dest: dest.trim() || undefined }),
+      });
+      const j = await r.json();
+      if (!r.ok) setErr(j.error || `HTTP ${r.status}`);
+      else setJob(j);
+    } catch (e) { setErr(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+
+  const shown = assets.filter(a => filter === 'all' ? true : a.kind === filter);
+  const nImg = assets.filter(a => a.kind === 'image').length;
+  const nVid = assets.filter(a => a.kind === 'video').length;
+  const pct = job && job.total ? Math.min(100, Math.round(((job.saved + job.skipped) / job.total) * 100)) : 0;
+
+  return (
+    <div className="h-full flex flex-col overflow-hidden">
+      {/* Header + controls stay put; only the grid scrolls. The root must be
+          h-full, not flex-1 — <main> here is `relative`, not a flex parent,
+          so flex-1 leaves the panel unconstrained and nothing scrolls. */}
+      <div className="shrink-0 px-6 pt-6 pb-2 overflow-y-auto" style={{ maxHeight: '62%' }}>
+      <div className="max-w-[1600px] mx-auto">
+        <div className="flex items-center gap-3 mb-1">
+          <Download size={20} color="#22d3ee" />
+          <h2 className="text-xl font-semibold text-white">Flow Backfill</h2>
+        </div>
+        <p className="text-[13px] text-slate-400 mb-5">
+          Paste a Google Flow project URL. Every still downloads at <b className="text-slate-200">4K upscaled</b>,
+          every clip at <b className="text-slate-200">1080p upscaled</b>. Video 4K is skipped on purpose — Flow charges
+          50 credits per clip for it.
+        </p>
+
+        {/* Controls */}
+        <div className="rounded-xl p-4 mb-5" style={{ background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' }}>
+          <div className="flex flex-wrap gap-3 items-end">
+            <div className="flex-1 min-w-[320px]">
+              <label className="block text-[11px] uppercase tracking-wide text-slate-500 mb-1">Flow project URL</label>
+              <input value={url} onChange={e => setUrl(e.target.value)}
+                placeholder="https://flow.google.com/u/1/project/…"
+                className="w-full px-3 py-2 rounded-lg text-[13px] text-slate-100 outline-none"
+                style={{ background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' }} />
+            </div>
+            <div className="w-[220px]">
+              <label className="block text-[11px] uppercase tracking-wide text-slate-500 mb-1">Folder (optional)</label>
+              <input value={dest} onChange={e => setDest(e.target.value)}
+                placeholder="auto from Flow title"
+                className="w-full px-3 py-2 rounded-lg text-[13px] text-slate-100 outline-none"
+                style={{ background: '#0b1020', border: '1px solid rgba(255,255,255,0.1)' }} />
+            </div>
+            {job?.running ? (
+              <button onClick={async () => { await fetch('/api/flow/cancel', { method: 'POST' }); }}
+                className="px-5 py-2 rounded-lg text-[13px] font-semibold"
+                style={{ background: '#7f1d1d', color: '#fecaca' }}>
+                Stop
+              </button>
+            ) : (
+              <button onClick={start} disabled={busy || !url.trim()}
+                className="px-5 py-2 rounded-lg text-[13px] font-semibold transition-all disabled:opacity-40"
+                style={{ background: '#f97316', color: '#0b1020' }}>
+                {busy ? 'Starting…' : 'Download All'}
+              </button>
+            )}
+            <button onClick={() => { loadAssets(); loadFolders(); }} title="Refresh"
+              className="px-3 py-2 rounded-lg" style={{ background: '#1e293b', color: '#cbd5e1' }}>
+              <RefreshCw size={15} />
+            </button>
+          </div>
+          {/* Switch between the results of previously-backfilled projects
+              without starting a new run. */}
+          {folders.length > 0 && (
+            <div className="flex items-center gap-2 mt-3 flex-wrap">
+              <FolderOpen size={13} color="#64748b" />
+              <span className="text-[11px] text-slate-500 mr-1">Downloaded projects:</span>
+              {folders.map(f => (
+                <button key={f.folder} onClick={() => { setFolder(f.folder); loadAssets(f.folder); }}
+                  className="px-2.5 py-1 rounded-md text-[11.5px] transition-colors"
+                  style={{
+                    background: folder === f.folder ? '#22d3ee22' : '#0b1020',
+                    color: folder === f.folder ? '#22d3ee' : '#94a3b8',
+                    border: `1px solid ${folder === f.folder ? '#22d3ee55' : 'rgba(255,255,255,0.08)'}`,
+                  }}>
+                  {f.folder} <span className="opacity-60">{f.images + f.videos}</span>
+                </button>
+              ))}
+            </div>
+          )}
+          {err && <div className="mt-3 text-[12px] text-rose-400">{err}</div>}
+        </div>
+
+        {/* Progress */}
+        {job && (job.running || job.phase === 'done' || job.phase === 'error') && (
+          <div className="rounded-xl p-4 mb-5" style={{ background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' }}>
+            <div className="flex items-center justify-between mb-2">
+              <div className="text-[13px] text-slate-200">
+                <span className="uppercase text-[11px] tracking-wide px-2 py-0.5 rounded mr-2"
+                  style={{
+                    background: job.phase === 'error' ? '#7f1d1d' : job.phase === 'done' ? '#14532d'
+                      : job.phase === 'cancelled' ? '#78350f' : '#1e3a5f',
+                    color: job.phase === 'error' ? '#fca5a5' : job.phase === 'done' ? '#86efac'
+                      : job.phase === 'cancelled' ? '#fcd34d' : '#93c5fd',
+                  }}>{job.phase}</span>
+                {job.folder && <span className="text-slate-400">{job.folder}</span>}
+              </div>
+              <div className="text-[12px] text-slate-400 tabular-nums">
+                {job.phase === 'enumerating' || job.phase === 'scanning clips'
+                  ? `found ${job.found_images || 0} images · ${job.found_videos || 0} clips`
+                  : <>{job.saved} saved · {job.skipped} skipped · {job.failed} failed
+                      {job.total ? ` · of ${job.total}` : ''}</>}
+              </div>
+            </div>
+            <div className="h-1.5 rounded-full overflow-hidden" style={{ background: '#1e293b' }}>
+              {job.phase === 'enumerating' || job.phase === 'scanning clips' ? (
+                <motion.div className="h-full rounded-full"
+                  style={{ width: '30%', background: '#22d3ee' }}
+                  animate={{ x: ['-100%', '340%'] }}
+                  transition={{ repeat: Infinity, duration: 1.6, ease: 'linear' }} />
+              ) : (
+                <div className="h-full rounded-full transition-all"
+                  style={{ width: `${pct}%`, background: job.phase === 'error' ? '#ef4444' : '#22d3ee' }} />
+              )}
+            </div>
+            {job.last && <div className="mt-2 text-[11px] text-slate-500 truncate font-mono">{job.last}</div>}
+            {job.error && <div className="mt-2 text-[12px] text-rose-400">{job.error}</div>}
+          </div>
+        )}
+
+        {/* Grid toolbar */}
+        {assets.length > 0 && (
+          <div className="flex items-center gap-3 mb-3">
+            <div className="flex rounded-lg overflow-hidden" style={{ border: '1px solid rgba(255,255,255,0.1)' }}>
+              {(['all', 'image', 'video'] as const).map(k => (
+                <button key={k} onClick={() => setFilter(k)}
+                  className="px-3 py-1.5 text-[12px] font-medium transition-colors"
+                  style={{ background: filter === k ? '#22d3ee22' : 'transparent', color: filter === k ? '#22d3ee' : '#94a3b8' }}>
+                  {k === 'all' ? `All ${assets.length}` : k === 'image' ? `Images ${nImg}` : `Videos ${nVid}`}
+                </button>
+              ))}
+            </div>
+            <div className="flex-1" />
+            <span className="text-[11px] text-slate-500">Tile size</span>
+            <input type="range" min={140} max={420} step={20} value={zoom}
+              onChange={e => setZoom(Number(e.target.value))} className="w-[140px]" />
+          </div>
+        )}
+
+      </div>
+      </div>
+
+      {/* Scrolling grid region */}
+      <div className="flex-1 min-h-0 overflow-y-auto px-6 pb-6">
+        <div className="max-w-[1600px] mx-auto">
+        {shown.length === 0 ? (
+          <div className="rounded-xl p-10 text-center text-slate-500 text-[13px]"
+            style={{ background: '#0f1629', border: '1px dashed rgba(255,255,255,0.1)' }}>
+            {job?.running
+              ? (job.phase === 'enumerating' || job.phase === 'scanning clips'
+                  ? `Scanning the Flow project… found ${job.found_images || 0} images, ${job.found_videos || 0} clips. Downloads start as soon as the scan finishes.`
+                  : 'Downloading… tiles appear here as files land.')
+              : 'No media yet. Paste a Flow project URL above and hit Download All.'}
+          </div>
+        ) : (
+          <div className="grid gap-3 pb-8"
+            style={{ gridTemplateColumns: `repeat(auto-fill, minmax(${zoom}px, 1fr))` }}>
+            {shown.map(a => (
+              <div key={a.url} onClick={() => setLightbox(a)}
+                className="rounded-xl overflow-hidden cursor-pointer group transition-all"
+                style={{ background: '#0f1629', border: '1px solid rgba(255,255,255,0.07)' }}>
+                <div className="relative w-full" style={{ aspectRatio: '16 / 9', background: '#0b1020' }}>
+                  {a.kind === 'image' ? (
+                    <img src={a.url} alt={a.name} loading="lazy"
+                      className="w-full h-full object-cover transition-transform group-hover:scale-[1.03]" />
+                  ) : (
+                    <video src={a.url} preload="metadata" muted playsInline
+                      className="w-full h-full object-cover"
+                      onMouseEnter={e => { (e.currentTarget as HTMLVideoElement).play().catch(() => {}); }}
+                      onMouseLeave={e => { const v = e.currentTarget as HTMLVideoElement; v.pause(); v.currentTime = 0; }} />
+                  )}
+                  <span className="absolute top-2 left-2 px-1.5 py-0.5 rounded text-[10px] font-semibold uppercase"
+                    style={{ background: a.kind === 'video' ? '#7c2d12cc' : '#0f766ecc', color: '#fff' }}>
+                    {a.kind === 'video' ? '1080p' : '4K'}
+                  </span>
+                </div>
+                <div className="px-2.5 py-2">
+                  <div className="text-[11.5px] text-slate-200 truncate font-medium" title={a.caption || a.name}>
+                    {a.name.replace(/\.[a-z0-9]+$/i, '')}
+                  </div>
+                  {a.caption && (
+                    <div className="text-[10.5px] text-slate-400 truncate" title={a.caption}>{a.caption}</div>
+                  )}
+                  <div className="text-[10px] text-slate-500 tabular-nums">
+                    {(a.size / 1048576).toFixed(1)} MB{a.section ? ` · ${a.section}` : ''}
+                  </div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        </div>
+      </div>
+
+        {/* Lightbox — full element, for matching against Flow side by side */}
+        {lightbox && (
+          <div onClick={() => setLightbox(null)}
+            className="fixed inset-0 z-50 flex items-center justify-center p-8"
+            style={{ background: 'rgba(3,7,18,0.92)' }}>
+            <button className="absolute top-5 right-6 text-slate-300 hover:text-white" onClick={() => setLightbox(null)}>
+              <X size={22} />
+            </button>
+            <div onClick={e => e.stopPropagation()} className="max-w-[92vw] max-h-[88vh] flex flex-col items-center gap-3">
+              {lightbox.kind === 'image'
+                ? <img src={lightbox.url} alt={lightbox.name} className="max-w-full max-h-[80vh] object-contain rounded-lg" />
+                : <video src={lightbox.url} controls autoPlay className="max-w-full max-h-[80vh] rounded-lg" />}
+              <div className="text-center">
+                <div className="text-[13px] text-slate-200">{lightbox.name.replace(/\.[a-z0-9]+$/i, '')}</div>
+                {lightbox.caption && <div className="text-[12px] text-slate-400 mt-0.5">{lightbox.caption}</div>}
+              </div>
+            </div>
+          </div>
+        )}
+    </div>
+  );
+}
+
+
 export default function App() {
   const [token] = useState(() => {
     const q = new URLSearchParams(location.search).get('token');
     if (q) { localStorage.setItem('lotus_token', q); return q; }
     return localStorage.getItem('lotus_token') || prompt('LOTUS auth token:') || '';
   });
+  // /api, /projects and /recordings need the token; the server answers this
+  // with an HttpOnly session cookie so <img>/<video> and plain fetches work.
+  useEffect(() => {
+    if (token) fetch('/api/session', { method: 'POST', headers: { Authorization: `Bearer ${token}` } }).catch(() => {});
+  }, [token]);
   const { pipeline, toast, connected, send, directAction, activity, news, claude, analysis,
           postReview, improvement, imageGen, voiceState, lastReply,
           geminiStatus, geminiTest, setGeminiTest,
@@ -6555,7 +7858,7 @@ export default function App() {
   const [input, setInput] = useState('');
   const [config, setConfig] = useState<LotusConfig | null>(null);
   const [configErr, setConfigErr] = useState<string>('');
-  const [activeTab, setActiveTab] = useState<'main' | 'actions' | 'pipeline' | 'pipelines' | 'queue' | 'gallery' | 'recordings'>('main');
+  const [activeTab, setActiveTab] = useState<'main' | 'actions' | 'pipeline' | 'pipelines' | 'queue' | 'gallery' | 'recordings' | 'flow' | 'social' | 'ads' | 'publish' | 'films'>('main');
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [recorder, setRecorder] = useState<{active: boolean; elapsed_s: number; file: string | null}>(
     { active: false, elapsed_s: 0, file: null });
@@ -6995,9 +8298,14 @@ export default function App() {
         {/* VERTICAL NAV RAIL (scrolls if buttons exceed height) */}
         <nav className="w-[64px] shrink-0 flex flex-col items-center py-2 gap-0.5 relative z-20 overflow-y-auto"
           style={{
-            background: 'rgba(10,15,28,0.55)',
-            backdropFilter: 'blur(20px) saturate(140%)',
-            WebkitBackdropFilter: 'blur(20px) saturate(140%)',
+            // SOLID background — deliberately NOT backdrop-filter. Electron's
+            // bundled Chromium fails to composite a backdrop-filter element's
+            // children (the nav icons) over the ReactFlow canvas in the
+            // Pipeline view, so the whole rail vanished there (worked in a
+            // newer standalone Chrome, which is why it looked fine over CDP).
+            // An opaque background paints reliably over any content, incl. the
+            // node-graph canvas.
+            background: '#0b1020',
             borderRight: '1px solid rgba(255,255,255,0.06)',
             scrollbarWidth: 'none',
           }}>
@@ -7008,8 +8316,13 @@ export default function App() {
             { key: 'pipelines',  label: 'All Pipelines', Icon: Grid3X3, tone: '#10b981' },
             { key: 'queue',      label: 'Queue',      Icon: ListChecks, tone: '#a78bfa' },
             { key: 'gallery',    label: 'Gallery',    Icon: Library,  tone: '#a855f7' },
+            { key: 'flow',       label: 'Flow Backfill', Icon: Download, tone: '#22d3ee' },
+            { key: 'films',      label: 'Films',      Icon: Clapperboard, tone: '#f97316' },
+            { key: 'publish',    label: 'Publish',    Icon: Send,     tone: '#22c55e' },
+            { key: 'social',     label: 'Social',     Icon: MessageSquareReply, tone: '#e1306c' },
+            { key: 'ads',        label: 'Ads',        Icon: Megaphone, tone: '#facc15' },
             { key: 'recordings', label: 'Recordings', Icon: Mic,      tone: '#ef4444' },
-          ] as { key: 'main'|'actions'|'pipeline'|'pipelines'|'queue'|'gallery'|'recordings'; label: string; Icon: any; tone: string }[]).map((t) => {
+          ] as { key: 'main'|'actions'|'pipeline'|'pipelines'|'queue'|'gallery'|'recordings'|'flow'|'social'|'ads'|'publish'|'films'; label: string; Icon: any; tone: string }[]).map((t) => {
             const isActive = activeTab === t.key;
             return (
               <button key={t.key}
@@ -7158,8 +8471,8 @@ export default function App() {
                 directAction('reopen_pipeline', { id });
                 setActiveTab('pipeline');
               }}
-              onCreate={(name) => {
-                directAction('start_pipeline', { name });
+              onCreate={(name, kind) => {
+                directAction('start_pipeline', { name, kind });
                 // After creating, switch to the Pipeline tab so the user
                 // can immediately drop the source MD file onto the new
                 // pipeline's ask_location stage.
@@ -7175,6 +8488,16 @@ export default function App() {
             <QueueView />
           ) : activeTab === 'gallery' ? (
             <GalleryTab />
+          ) : activeTab === 'flow' ? (
+            <FlowBackfillView />
+          ) : activeTab === 'films' ? (
+            <FilmsView />
+          ) : activeTab === 'publish' ? (
+            <PublishView />
+          ) : activeTab === 'social' ? (
+            <SocialView />
+          ) : activeTab === 'ads' ? (
+            <AdsView />
           ) : activeTab === 'recordings' ? (
             <RecordingsTab recorder={recorder}
               onStart={() => directAction('rec_start')}

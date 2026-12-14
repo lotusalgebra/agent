@@ -59,6 +59,32 @@ def _default_config() -> dict:
             # Set via dashboard / POST /api/config/pipeline at runtime, or
             # with the LOTUS_GEN_IMAGE_PIPELINE env var at boot.
             "pipeline": "playwright",
+            # Gemini web-app model + thinking level that gemini_bot selects
+            # before generating. None = DON'T touch Gemini's mode picker at
+            # all; inherit whatever the signed-in account is already on.
+            #
+            # None is the default on purpose. Generating by hand is fast
+            # because the account sits on a fast model — forcing a reasoning
+            # model (3.1 Pro / Extended) makes Gemini *reason about* the
+            # image prompt and answer with prose, which is what the
+            # text-only regen loop in gemini_bot exists to fight. Set these
+            # to a menu label (e.g. "3.1 Pro" / "Extended") only when you
+            # deliberately want that behaviour back.
+            "gemini_model": None,
+            "thinking_level": None,
+        },
+        "video": {
+            # Primary video-gen engine for the Flow Video pipeline. Fall-back
+            # chain in _gen_video runs the other as backup. Valid values:
+            #   "flow" — flow_video.py (Google Flow / Veo, text- & image-to-video)
+            #   "grok" — grok_video.py (grok.com/imagine, image-to-video only)
+            # Set via dashboard / POST /api/config/video-pipeline at runtime,
+            # or with the LOTUS_GEN_VIDEO_PIPELINE env var at boot.
+            "pipeline": "flow",
+            "default_aspect": "9:16",       # Flow video supports 9:16 or 16:9
+            "default_duration": "8s",       # 4s | 6s | 8s | 10s
+            "clip_ext": ".mp4",
+            "clip_prefix": "Clip",
         },
         "ollama": {
             # The Gemma variant LOTUS uses for every local-brain call
@@ -88,6 +114,40 @@ def load() -> dict:
 
 def save(cfg: dict) -> None:
     CONFIG_PATH.write_text(json.dumps(cfg, indent=2))
+
+
+def google_authuser() -> int:
+    """Which Google account the browser bots should drive.
+
+    The LOTUS Chrome profile can hold several signed-in Google accounts.
+    Google addresses them by index: `gemini.google.com/u/<N>/app` and
+    `labs.google/fx/tools/flow?authuser=<N>`. Index 0 is whichever account
+    signed in first, which is NOT necessarily the one holding the paid
+    plan — and Veo/Flow credits belong to the *account*, so pointing the
+    bots at the wrong index silently spends the wrong balance (or finds
+    none).
+
+    Resolution order: LOTUS_GOOGLE_AUTHUSER env var, then `google.authuser`
+    in ~/.lotus_config.json, else 1 — the ULTRA account
+    (technology@lotusalgebra.com), which is the account this install is meant
+    to drive. The fallback used to be 0, which silently pointed the bots at
+    the personal gmail whenever the config key went missing: same UI, same
+    "somendra yadav" name, no error, just the wrong (unpaid) account.
+    """
+    env = os.environ.get("LOTUS_GOOGLE_AUTHUSER", "").strip()
+    if env.isdigit():
+        return int(env)
+    try:
+        v = load().get("google", {}).get("authuser")
+        if isinstance(v, bool):
+            return 1   # bool guard -> Ultra default
+        if isinstance(v, int) and v >= 0:
+            return v
+        if isinstance(v, str) and v.strip().isdigit():
+            return int(v.strip())
+    except Exception:
+        pass
+    return 1   # ULTRA is the default account for this install
 
 
 # ── Parent folder (brand + date) ───────────────────────────────────────────

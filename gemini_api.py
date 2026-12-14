@@ -26,6 +26,7 @@ LOTUS_GEMINI_IMAGE_MODEL env var.
 from __future__ import annotations
 
 import os
+import re
 import time
 import base64
 from pathlib import Path
@@ -193,28 +194,53 @@ def remove_api_key(preview_or_key: str) -> int:
     return removed
 
 
+def resolve_key(preview_or_key: str) -> str:
+    """Map a dashboard `AIzaSy…last4` preview back to the stored key. The
+    UI only ever holds previews, so its per-key Test button sends one;
+    anything that isn't a preview is returned unchanged."""
+    target = (preview_or_key or "").strip()
+    if "…" not in target:
+        return target
+    head, _, tail = target.partition("…")
+    for k in _resolve_api_keys():
+        if len(k) > 14 and k.startswith(head) and k.endswith(tail):
+            return k
+    return target
+
+
 def test_key(key: str, timeout: float = 20.0) -> dict:
     """Fire a tiny text-only call to confirm the key is live + has API
     access. Cheap: ~1c or free-tier, no image generated."""
     key = (key or "").strip()
     if not key:
         return {"ok": False, "error": "empty key"}
+    if "…" in key:
+        return {"ok": False, "error": "no stored key matches this preview", "kind": "auth"}
     try:
         from google import genai
     except Exception as e:
         return {"ok": False, "error": f"SDK missing: {e}"}
+    # Google retires pinned text models for new keys (gemini-2.5-flash now
+    # 404s "no longer available to new users"), so ping the rolling alias.
+    test_model = os.environ.get("LOTUS_GEMINI_TEST_MODEL", "gemini-flash-latest")
     try:
         client = genai.Client(api_key=key)
         r = client.models.generate_content(
-            model="gemini-2.5-flash",
+            model=test_model,
             contents=["ping"],
         )
         text = (getattr(r, "text", "") or "").strip()
-        return {"ok": True, "model": "gemini-2.5-flash",
+        return {"ok": True, "model": test_model,
                 "reply_preview": text[:60] or "(empty)"}
     except Exception as e:
-        msg = str(e)
-        kind = "rate_limit" if any(w in msg.lower() for w in ("429","quota","exceed")) else \
+        raw = str(e)
+        # Lead with Google's human-readable message — the dashboard only
+        # shows ~60 chars, which the "402 RESOURCE_EXHAUSTED. {'error': ..."
+        # preamble used up entirely.
+        m = re.search(r"'message': '([^']+)", raw)
+        msg = f"{raw.split('.')[0]}: {m.group(1)}" if m else raw
+        kind = "billing"    if any(w in raw.lower() for w in ("402","prepayment","credits are depleted")) else \
+               "rate_limit" if any(w in msg.lower() for w in ("429","quota","exceed")) else \
                "auth"       if any(w in msg.lower() for w in ("401","403","key","permission","invalid")) else \
                "network"    if any(w in msg.lower() for w in ("connect","network","timeout","dns")) else "other"
         return {"ok": False, "error": msg[:200], "kind": kind}

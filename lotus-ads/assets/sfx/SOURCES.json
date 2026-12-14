@@ -1,0 +1,14 @@
+{
+ "source": "pixabay.com sound effects, Pixabay Content License (free for commercial use, no attribution required); none marked 'Content ID Registered' when downloaded 2026-11-02",
+ "roles": {
+  "whoosh": {"file": "src/dragon-studio-simple-whoosh-382724.mp3", "page": "https://pixabay.com/sound-effects/film-special-effects-simple-whoosh-382724/"},
+  "pop":    {"file": "src/dragon-studio-clean-minimal-pop-467466.mp3", "page": "https://pixabay.com/sound-effects/clean-minimal-pop-467466/"},
+  "tick":   {"file": "src/dragon-studio-clock-ticking-sfx-467486.mp3", "page": "https://pixabay.com/sound-effects/clock-ticking-sfx-467486/"},
+  "swipe":  {"file": "src/dragon-studio-quick-swipe-405450.mp3", "page": "https://pixabay.com/sound-effects/film-special-effects-quick-swipe-405450/"},
+  "type":   {"file": "src/soundreality-keyboard-typing-sfx-525007.mp3", "page": "https://pixabay.com/sound-effects/film-special-effects-keyboard-typing-sfx-525007/"},
+  "ding":   {"file": "src/dragon-studio-cash-register-kaching-376867.mp3", "page": "https://pixabay.com/sound-effects/film-special-effects-cash-register-kaching-376867/"},
+  "impact": {"file": "src/universfield-impact-boom-05-352465.mp3", "page": "https://pixabay.com/sound-effects/impact-boom-05-352465/", "note": "reused from the 2026-10 Shorts edits"},
+  "hit":    {"file": "src/universfield-impact-hit-352702.mp3", "page": "https://pixabay.com/sound-effects/impact-hit-352702/", "note": "reused from the 2026-10 Shorts edits"}
+ },
+ "processing": "<role>.wav = 48 kHz stereo PCM, lead silence trimmed to 5 ms pre-roll (scratch script, 2026-11-02)"
+}

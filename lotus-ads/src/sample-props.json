@@ -1,0 +1,227 @@
+{
+ "format": "9x16",
+ "fps": 30,
+ "brand": {
+  "name": "Kaze Pass",
+  "primary": "#0B5D52",
+  "accent": "#FFD23F",
+  "text": "#FFFFFF",
+  "headlineFont": "Anton",
+  "logo": null
+ },
+ "hook": {
+  "text": "Tokyo to Kyoto in *2h 15m*",
+  "kicker": "Japan Rail \u00b7 7-day pass",
+  "durationSec": 2.2
+ },
+ "scenes": [
+  {
+   "src": "jobs/kaze-pass/clip_a81f1cc0f5.mp4",
+   "startSec": 0.0,
+   "durationSec": 2.2,
+   "focusX": 0.45,
+   "focusY": 0.5
+  },
+  {
+   "src": "jobs/kaze-pass/clip_f46ed6d6ca.mp4",
+   "startSec": 2.2,
+   "durationSec": 1.9,
+   "focusX": 0.5,
+   "focusY": 0.5
+  },
+  {
+   "src": "jobs/kaze-pass/clip_d4fdaa8568.mp4",
+   "startSec": 4.1,
+   "durationSec": 1.7,
+   "focusX": 0.5,
+   "focusY": 0.5
+  },
+  {
+   "src": "jobs/kaze-pass/clip_4a42cb655d.mp4",
+   "startSec": 5.8,
+   "durationSec": 1.7,
+   "focusX": 0.5,
+   "focusY": 0.5
+  },
+  {
+   "src": "jobs/kaze-pass/clip_d7fc09ffbd.mp4",
+   "startSec": 7.5,
+   "durationSec": 5.0,
+   "focusX": 0.5,
+   "focusY": 0.5
+  }
+ ],
+ "captions": [
+  {
+   "start": 2.35,
+   "end": 3.175,
+   "words": [
+    {
+     "text": "300",
+     "emphasis": false,
+     "start": 2.35,
+     "end": 3.175
+    },
+    {
+     "text": "km/h.",
+     "emphasis": false,
+     "start": 2.46,
+     "end": 3.175
+    }
+   ]
+  },
+  {
+   "start": 3.175,
+   "end": 4.0,
+   "words": [
+    {
+     "text": "Zero",
+     "emphasis": true,
+     "start": 3.175,
+     "end": 4.0
+    },
+    {
+     "text": "traffic.",
+     "emphasis": false,
+     "start": 3.285,
+     "end": 4.0
+    }
+   ]
+  },
+  {
+   "start": 4.25,
+   "end": 4.65,
+   "words": [
+    {
+     "text": "Tunnels.",
+     "emphasis": false,
+     "start": 4.25,
+     "end": 4.65
+    }
+   ]
+  },
+  {
+   "start": 4.65,
+   "end": 5.05,
+   "words": [
+    {
+     "text": "Mountains.",
+     "emphasis": false,
+     "start": 4.65,
+     "end": 5.05
+    }
+   ]
+  },
+  {
+   "start": 5.05,
+   "end": 5.7,
+   "words": [
+    {
+     "text": "Sea",
+     "emphasis": true,
+     "start": 5.05,
+     "end": 5.7
+    },
+    {
+     "text": "views.",
+     "emphasis": true,
+     "start": 5.16,
+     "end": 5.7
+    }
+   ]
+  },
+  {
+   "start": 5.95,
+   "end": 6.792,
+   "words": [
+    {
+     "text": "Unlimited",
+     "emphasis": true,
+     "start": 5.95,
+     "end": 6.792
+    },
+    {
+     "text": "rides",
+     "emphasis": false,
+     "start": 6.06,
+     "end": 6.792
+    },
+    {
+     "text": "for",
+     "emphasis": false,
+     "start": 6.17,
+     "end": 6.792
+    }
+   ]
+  },
+  {
+   "start": 6.792,
+   "end": 7.4,
+   "words": [
+    {
+     "text": "7",
+     "emphasis": false,
+     "start": 6.792,
+     "end": 7.4
+    },
+    {
+     "text": "days.",
+     "emphasis": false,
+     "start": 6.902,
+     "end": 7.4
+    }
+   ]
+  },
+  {
+   "start": 7.65,
+   "end": 8.862,
+   "words": [
+    {
+     "text": "Board",
+     "emphasis": false,
+     "start": 7.65,
+     "end": 8.862
+    },
+    {
+     "text": "in",
+     "emphasis": false,
+     "start": 7.76,
+     "end": 8.862
+    },
+    {
+     "text": "5",
+     "emphasis": true,
+     "start": 7.87,
+     "end": 8.862
+    }
+   ]
+  },
+  {
+   "start": 8.862,
+   "end": 9.4,
+   "words": [
+    {
+     "text": "minutes.",
+     "emphasis": true,
+     "start": 8.862,
+     "end": 9.4
+    }
+   ]
+  }
+ ],
+ "cta": {
+  "headline": "Ride Japan at 300 km/h",
+  "button": "Get your pass",
+  "sub": "kazepass.example \u00b7 7, 14 or 21 days",
+  "startSec": 9.5
+ },
+ "audio": {
+  "music": "jobs/kaze-pass/music_29dc69e7f3.wav",
+  "musicVolume": 0.7,
+  "vo": null,
+  "duckVolume": 0.16,
+  "voSegments": []
+ },
+ "durationSec": 12.5,
+ "showSafeZones": false
+}

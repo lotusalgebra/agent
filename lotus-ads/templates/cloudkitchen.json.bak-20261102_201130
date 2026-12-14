@@ -1,0 +1,97 @@
+{
+ "id": "cloudkitchen",
+ "template": "cloudkitchen",
+ "_template": {
+  "name": "Cloud Kitchen",
+  "bestFor": "Delivery-only kitchens, QSR, food on Swiggy/Zomato",
+  "look": "Poppins, sticker captions, slide cuts, app-style order card with rating + coupon",
+  "archetype": "Problem-agitation"
+ },
+ "_note": "Starter brief. Archetype and hooks follow the ad-creative hook system (two different hook moves for A/B, on-ramp continues the hook). Scene cards: review, callouts, split, countdown, checklist, agitate. Photos: Pixabay stock - swap in the client's own.",
+ "brand": {
+  "name": "Bowl Theory",
+  "primary": "#E8590C",
+  "accent": "#FFE066",
+  "text": "#FFFFFF"
+ },
+ "formats": [
+  "9x16",
+  "4x5",
+  "1x1",
+  "16x9"
+ ],
+ "music": {
+  "src": "assets/music/soundoffreedom-mellow-soul-blues-606433.wav",
+  "start": 12.0,
+  "volume": 0.65
+ },
+ "voice": {
+  "provider": "none"
+ },
+ "endCardSec": 3.2,
+ "offer": {
+  "item": "Butter Chicken Bowl + Drink",
+  "price": "₹199",
+  "mrp": "₹299",
+  "badge": "33% OFF",
+  "rating": 4.6,
+  "reviews": "20k+ ratings",
+  "code": "BOWL50",
+  "chips": [
+   "30 min",
+   "Free delivery over ₹249"
+  ],
+  "fromScene": 2
+ },
+ "cta": {
+  "headline": "Dinner's sorted",
+  "button": "Order now",
+  "sub": "Delivering across Pune"
+ },
+ "scenes": [
+  {
+   "dur": 2.3,
+   "image": "assets/stock/cloudkitchen/biryani-8563961.jpg"
+  },
+  {
+   "dur": 2.2,
+   "image": "assets/stock/cloudkitchen/work-6891501.jpg",
+   "text": "Late. *Cold.* Soggy.",
+   "card": {
+    "type": "agitate"
+   }
+  },
+  {
+   "dur": 2.2,
+   "image": "assets/stock/cloudkitchen/food-7674454.jpg",
+   "big": "30 min",
+   "text": "Hot at your door in *30 minutes*"
+  },
+  {
+   "dur": 3.0,
+   "image": "assets/stock/cloudkitchen/03-44-42-232.jpg",
+   "text": "",
+   "card": {
+    "type": "review",
+    "quote": "Ordered at 9, eating by 9:25. Still sizzling.",
+    "name": "Rahul K.",
+    "detail": "Pune",
+    "rating": 5
+   }
+  }
+ ],
+ "variants": [
+  {
+   "id": "cold",
+   "kicker": "Sound familiar?",
+   "hook": "Tired of *cold* delivery food?",
+   "_move": "problem"
+  },
+  {
+   "id": "pov",
+   "kicker": "Now delivering",
+   "hook": "POV: dinner arrives *still sizzling*",
+   "_move": "POV"
+  }
+ ]
+}

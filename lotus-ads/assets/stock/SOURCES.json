@@ -1,0 +1,113 @@
+{
+ "source": "pixabay.com, Pixabay Content License (free for commercial use, no attribution required); downloaded 2026-11-01; branded/logo shots excluded",
+ "picked": {
+  "ecommerce": [
+   {
+    "file": "hoes-5262216.jpg",
+    "page": "https://pixabay.com/photos/5262216"
+   },
+   {
+    "file": "running-shoes-2263268.jpg",
+    "page": "https://pixabay.com/photos/2263268"
+   },
+   {
+    "file": "shopping-791585.jpg",
+    "page": "https://pixabay.com/photos/791585"
+   },
+   {
+    "file": "sneep-crew-6306330.jpg",
+    "page": "https://pixabay.com/photos/6306330"
+   }
+  ],
+  "beverage": [
+   {
+    "file": "lemon-5846645.jpg",
+    "page": "https://pixabay.com/photos/5846645"
+   },
+   {
+    "file": "lemon-4827093.jpg",
+    "page": "https://pixabay.com/photos/4827093"
+   },
+   {
+    "file": "cocktail-6403650.jpg",
+    "page": "https://pixabay.com/photos/6403650"
+   },
+   {
+    "file": "black-background-5047878.jpg",
+    "page": "https://pixabay.com/photos/5047878"
+   }
+  ],
+  "restaurant": [
+   {
+    "file": "candles-4220874.jpg",
+    "page": "https://pixabay.com/photos/4220874"
+   },
+   {
+    "file": "india-1481504.jpg",
+    "page": "https://pixabay.com/photos/1481504"
+   },
+   {
+    "file": "erwinbosman-chef-10264466.jpg",
+    "page": "https://pixabay.com/photos/10264466"
+   },
+   {
+    "file": "chairs-7166790.jpg",
+    "page": "https://pixabay.com/photos/7166790"
+   }
+  ],
+  "jewellery": [
+   {
+    "file": "wedding-9371895.jpg",
+    "page": "https://pixabay.com/photos/9371895"
+   },
+   {
+    "file": "mehendi-4004294.jpg",
+    "page": "https://pixabay.com/photos/4004294"
+   },
+   {
+    "file": "ring-4696382.jpg",
+    "page": "https://pixabay.com/photos/4696382"
+   },
+   {
+    "file": "woman-9417377.jpg",
+    "page": "https://pixabay.com/photos/9417377"
+   }
+  ],
+  "cloudkitchen": [
+   {
+    "file": "biryani-8563961.jpg",
+    "page": "https://pixabay.com/photos/8563961"
+   },
+   {
+    "file": "work-6891501.jpg",
+    "page": "https://pixabay.com/photos/6891501"
+   },
+   {
+    "file": "food-7674454.jpg",
+    "page": "https://pixabay.com/photos/7674454"
+   },
+   {
+    "file": "03-44-42-232.jpg",
+    "page": "https://pixabay.com/photos/232"
+   }
+  ],
+  "d2c": [
+   {
+    "file": "woman-6670766.jpg",
+    "page": "https://pixabay.com/photos/6670766"
+   },
+   {
+    "file": "essential-oils-2535803.jpg",
+    "page": "https://pixabay.com/photos/2535803"
+   },
+   {
+    "file": "woman-8826707.jpg",
+    "page": "https://pixabay.com/photos/8826707"
+   },
+   {
+    "file": "care-4722268.jpg",
+    "page": "https://pixabay.com/photos/4722268"
+   }
+  ]
+ }
+}

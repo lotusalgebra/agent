@@ -1,0 +1,21 @@
+{
+  "id": "kaze-pass",
+  "_note": "Demo brand (fictional). Footage: AI-generated bullet-train clips.",
+  "brand": {"name": "Kaze Pass", "primary": "#0B5D52", "accent": "#FFD23F", "text": "#FFFFFF", "headlineFont": "Anton", "logo": null},
+  "formats": ["9x16", "4x5", "1x1", "16x9"],
+  "music": {"src": "assets/music/alex-morgan-epic-cinematic-bold-drums-573877.wav", "start": 18.8, "volume": 0.7},
+  "voice": {"provider": "none"},
+  "endCardSec": 3.0,
+  "cta": {"headline": "Ride Japan at 300 km/h", "button": "Get your pass", "sub": "kazepass.example · 7, 14 or 21 days"},
+  "scenes": [
+    {"clip": "~/Desktop/LOTUS Projects/bullet-train/Videos/Clip1.mp4",  "in": 0.0, "dur": 2.2, "focusX": 0.45},
+    {"clip": "~/Desktop/LOTUS Projects/bullet-train/Videos/Clip24.mp4", "in": 0.0, "dur": 1.9, "text": "300 km/h. *Zero* traffic."},
+    {"clip": "~/Desktop/LOTUS Projects/bullet-train/Videos/Clip7.mp4",  "in": 0.0, "dur": 1.7, "text": "Tunnels. Mountains. *Sea views.*"},
+    {"clip": "~/Desktop/LOTUS Projects/bullet-train/Videos/Clip13.mp4", "in": 6.0, "dur": 1.7, "text": "*Unlimited* rides for 7 days."},
+    {"clip": "~/Desktop/LOTUS Projects/bullet-train/Videos/Clip1.mp4",  "in": 4.0, "dur": 2.0, "text": "Board in *5 minutes.*"}
+  ],
+  "variants": [
+    {"id": "speed", "kicker": "Japan Rail · 7-day pass", "hook": "Tokyo to Kyoto in *2h 15m*"},
+    {"id": "skip",  "kicker": "Travel hack", "hook": "Skip the *airport* in Japan"}
+  ]
+}
