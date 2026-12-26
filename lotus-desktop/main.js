@@ -34,7 +34,12 @@ function spawnBundledMother() {
   }
   motherProcess = spawn(exe, ['v'], {
     cwd: path.dirname(exe),
-    env: { ...process.env, PYTHONUNBUFFERED: '1' },
+    env: {
+      ...process.env,
+      PYTHONUNBUFFERED: '1',
+      // Apps opened from Finder get a bare PATH without ffmpeg, node or claude.
+      PATH: [path.join(os.homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', process.env.PATH].join(':'),
+    },
     stdio: ['ignore', 'pipe', 'pipe'],
     detached: false,
   });

@@ -30,6 +30,8 @@ import subprocess
 import sys
 import tempfile
 
+from lotus_config import PYTHON
+
 SKILLS_ROOT = os.path.expanduser(os.environ.get("INSTA_SKILLS_ROOT", "~/.claude/skills"))
 CLAUDE_TIMEOUT = int(os.environ.get("INSTA_CLAUDE_TIMEOUT", "900"))
 
@@ -129,7 +131,7 @@ def run_tool(name, text, *args, timeout=30):
         fh.write(text)
         tmp = fh.name
     try:
-        cmd = [sys.executable, _script_path(name)]
+        cmd = [PYTHON, _script_path(name)]
         cmd += ["--hook", text] if name in ("hook", "yt_hook") else [tmp]
         cmd += [str(a) for a in args]
         out = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)

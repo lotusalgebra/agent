@@ -31,7 +31,9 @@ import time
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent / "lotus-ads"   # Remotion project
+from lotus_config import PYTHON, REPO_DIR
+
+ROOT = REPO_DIR / "lotus-ads"   # Remotion project
 PUBLIC = ROOT / "public"
 def _ff_tools() -> tuple[str, str, dict]:
     """ffmpeg/ffprobe: a system install if there is one, else the copy Remotion ships
@@ -395,7 +397,7 @@ def tts(text: str, voice: dict, out_wav: Path) -> str:
 
 def whisper_words(wav: Path) -> list[dict] | None:
     """Word timestamps from local whisper (LOTUS venv). None if unavailable."""
-    py = os.environ.get("LOTUS_ADS_WHISPER_PY", sys.executable)
+    py = os.environ.get("LOTUS_ADS_WHISPER_PY", PYTHON)
     if not Path(py).exists():
         return None
     code = (

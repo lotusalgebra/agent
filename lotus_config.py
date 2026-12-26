@@ -30,11 +30,18 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
 CONFIG_PATH = Path(os.path.expanduser("~/.lotus_config.json"))
+
+# Inside the packaged .app, __file__ is in the bundle and sys.executable is the
+# mother itself (running it would start a second LOTUS), so use the checkout.
+_FROZEN = getattr(sys, "frozen", False)
+REPO_DIR = Path.home() / "LotusAgent" if _FROZEN else Path(__file__).resolve().parent
+PYTHON = str(REPO_DIR / "venv" / "bin" / "python") if _FROZEN else sys.executable
 
 # Slot names whose file lives DIRECTLY in the parent folder (no Frame subfile).
 SINGLE_ITEM_SLOTS = ("ReelCover", "Story1", "Story2", "Story3")

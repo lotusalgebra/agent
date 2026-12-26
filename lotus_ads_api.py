@@ -22,6 +22,8 @@ import threading
 from datetime import datetime
 from pathlib import Path
 
+from lotus_config import REPO_DIR
+
 _JOB: dict = {
     "running": False, "brief": "", "id": "", "phase": "idle",  # idle|preparing|rendering|finishing|done|error|cancelled
     "total": 0, "rendered": 0, "current": "", "pct": 0, "last": "", "lint": [],
@@ -78,7 +80,7 @@ def list_briefs() -> list[dict]:
     return out
 
 
-_TEMPLATES_DIR = Path(__file__).resolve().parent / "lotus-ads" / "templates"
+_TEMPLATES_DIR = REPO_DIR / "lotus-ads" / "templates"
 _DEMO_PROJECT = "ads-templates"
 _NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}")
 

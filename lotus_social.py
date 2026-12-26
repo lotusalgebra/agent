@@ -35,9 +35,10 @@ from typing import Optional
 
 import lotus_llm
 import lotus_mcp
+from lotus_config import REPO_DIR
 
 DB_PATH = Path.home() / ".lotus_auth" / "social.db"
-REPORTS_DIR = Path(__file__).resolve().parent / "reports"
+REPORTS_DIR = REPO_DIR / "reports"
 PLATFORMS = ("instagram", "youtube")
 
 DEFAULT_VOICE = ("Warm, concise, genuinely helpful creator voice. Thank people "

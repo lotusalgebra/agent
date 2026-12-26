@@ -30,10 +30,11 @@ from pathlib import Path
 from typing import Optional
 
 import lotus_publish as _pub
+from lotus_config import REPO_DIR
 
 SKILL = Path(os.path.expanduser("~/.claude/skills/cinematic-film"))
 PY = SKILL / ".venv" / "bin" / "python"          # skia-python lives in the skill's own venv
-EDGE_TTS = Path(__file__).resolve().parent / "venv" / "bin" / "edge-tts"
+EDGE_TTS = REPO_DIR / "venv" / "bin" / "edge-tts"
 STATE = "lotus_film.json"
 SIZE_FINAL, SIZE_DRAFT = "1080x1920", "720x1280"
 STEP_TIMEOUT = int(os.environ.get("LOTUS_FILM_STEP_TIMEOUT", "3600"))
