@@ -19,7 +19,7 @@ Setup:
     3 Pro accounts → drop 3 keys in the file, get 3× daily quota.
   - Or export GEMINI_API_KEY / GOOGLE_API_KEY in the environment.
 
-Model: gemini-3.1-flash-image-preview (NB2). Configurable via
+Model: gemini-nano-banana-3 at 2K (~$0.05/image, no free tier). Configurable via
 LOTUS_GEMINI_IMAGE_MODEL env var.
 """
 
@@ -34,8 +34,24 @@ from typing import Optional
 
 _KEY_PATH = Path(os.path.expanduser("~/.lotus_auth/gemini_api_key.txt"))
 
-# Default to NB2 (Gemini 3.1 Flash Image). Falls back to NB1 on error.
-MODEL = os.environ.get("LOTUS_GEMINI_IMAGE_MODEL", "gemini-3.1-flash-image-preview")
+MODEL = os.environ.get("LOTUS_GEMINI_IMAGE_MODEL", "gemini-nano-banana-3")
+# Same price; must support 2K (gemini-2.5-flash-image doesn't).
+FALLBACK_MODEL = "gemini-nano-banana-2.1"
+
+# Images billed so far, so the API stops before the free credits run out.
+_COUNT_PATH = Path(os.path.expanduser("~/.lotus_auth/gemini_api_image_count.txt"))
+
+
+def images_used() -> int:
+    return int(_COUNT_PATH.read_text()) if _COUNT_PATH.exists() else 0
+
+
+def images_left() -> Optional[int]:
+    """Images until `image.api_image_limit`; None when no limit is set."""
+    import lotus_config
+    limit = lotus_config.load()["image"].get("api_image_limit")
+    return None if limit is None else max(0, int(limit) - images_used())
+
 
 # Module-level rotation state: the next index + per-key penalty cooldowns.
 # _penalty[key] = unix timestamp until which the key is skipped.
@@ -283,6 +299,10 @@ def create_image_and_download(prompt: str, save_to: str,
     if not prompt or not prompt.strip():
         if verbose: print("[gemini-api] Empty prompt.")
         return None
+    if images_left() == 0:
+        print("[gemini-api] image limit reached - API is off "
+              "(image.api_image_limit in ~/.lotus_config.json)")
+        return None
     keys = _resolve_api_keys()
     if not keys:
         if verbose:
@@ -312,7 +332,7 @@ def create_image_and_download(prompt: str, save_to: str,
         if not key: break
         tried += 1
         client = genai.Client(api_key=key)
-        model_id = "gemini-2.5-flash-image" if fallback_used else MODEL
+        model_id = FALLBACK_MODEL if fallback_used else MODEL
         if verbose:
             print(f"[gemini-api] try#{tried} model={model_id} key={key[:6]}…{key[-4:]} "
                   f"aspect={aspect} prompt={len(prompt)} chars")
@@ -322,7 +342,8 @@ def create_image_and_download(prompt: str, save_to: str,
                 contents=[prompt],
                 config=gt.GenerateContentConfig(
                     response_modalities=["IMAGE"],
-                    image_config=gt.ImageConfig(aspect_ratio=aspect),
+                    # Default is 1K, which the full-res gate rejects.
+                    image_config=gt.ImageConfig(aspect_ratio=aspect, image_size="2K"),
                 ),
             )
             break
@@ -337,6 +358,14 @@ def create_image_and_download(prompt: str, save_to: str,
             ))
             if verbose:
                 print(f"[gemini-api]   FAIL ({type(e).__name__}): {str(e)[:220]}")
+            # Out of prepaid credits: no model or retry will help this key.
+            if "402" in msg or "prepayment" in msg:
+                _penalise(key, seconds=60)
+                if tried >= len(keys):
+                    print("[gemini-api] NO CREDITS - add funds at "
+                          "https://aistudio.google.com/projects")
+                    break
+                continue
             # Plan-level quota exceeded (e.g. free-tier account hitting a
             # paid-only model) → the key itself is fine, just switch model.
             # Do NOT penalise the key since it'll work for the fallback.
@@ -344,7 +373,7 @@ def create_image_and_download(prompt: str, save_to: str,
                (is_model_access and not fallback_used):
                 if verbose:
                     print(f"[gemini-api]   model {model_id} unavailable on this plan — "
-                          f"falling back to gemini-2.5-flash-image")
+                          f"falling back to {FALLBACK_MODEL}")
                 fallback_used = True
                 resp = None
                 continue
@@ -415,6 +444,9 @@ def create_image_and_download(prompt: str, save_to: str,
             print(f"[gemini-api] no image returned. Response text: {txt[:240]!r}")
         return None
 
+    # shortcut: read-then-write, not safe for parallel renders; the pipeline
+    # renders one frame at a time.
+    _COUNT_PATH.write_text(str(images_used() + 1))
     # Write atomically.
     dst = Path(save_to)
     dst.parent.mkdir(parents=True, exist_ok=True)

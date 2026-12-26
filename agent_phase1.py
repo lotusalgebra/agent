@@ -26,7 +26,6 @@ from voice import VoiceEngine
 # Prefer the official google-genai API (fast, reliable, NB2). Fall back
 # to the Chrome+OCR automation if no API key is configured.
 
-_gen_api_plan_blocked: bool = False   # sticky once we've seen a 429-plan error
 
 # Engine name → (module name, callable name). Each callable has the same
 # signature (prompt, target, verbose=...) -> Optional[str]. Tiers run in
@@ -77,24 +76,27 @@ def _gen_image_chain(primary: str) -> list:
     barrage was confusing users about what was happening to their
     pipeline. If both playwright and api are unavailable, the frame
     fails and the user retries from the dashboard."""
+    # The API costs money per image, so it only runs when the user picks it.
+    if primary == "playwright":
+        return ["playwright"]
     natural = ["playwright", "api"]   # 'human' deliberately excluded
     chain = [primary] + [e for e in natural if e != primary]
-    # If user explicitly picked 'human' as primary, keep it — and let
-    # playwright + api be available as fallbacks for that case.
+    # If user explicitly picked 'human' as primary, keep it — with
+    # playwright as the fallback for that case.
     if primary == "human":
-        chain = ["human", "playwright", "api"]
+        chain = ["human", "playwright"]
     # Flow is an alternative-source engine — when picked, keep playwright
-    # + api as fallbacks for aspect mismatches and Flow outages.
+    # as the fallback for aspect mismatches and Flow outages.
     elif primary == "flow":
-        chain = ["flow", "playwright", "api"]
+        chain = ["flow", "playwright"]
     return chain
 
 
 def _gen_image(prompt: str, target: str, verbose: bool = True) -> Optional[str]:
     """Single entry point for all image generation across the agent.
 
-    Default priority: Playwright (gemini_bot) → human (gemini_bot_human) → API
-    (gemini_api). The primary tier is configurable at runtime via:
+    Default: Playwright (gemini_bot) only. Picking the API (gemini_api) falls
+    back to Playwright, never the reverse. The primary tier is configurable at runtime via:
       - dashboard / POST /api/config/pipeline   (preferred for live switching)
       - ~/.lotus_config.json `image.pipeline`   (persisted)
       - LOTUS_GEN_IMAGE_PIPELINE env var        (boot-time override)
@@ -106,18 +108,12 @@ def _gen_image(prompt: str, target: str, verbose: bool = True) -> Optional[str]:
     NOTE: grok_bot is NOT used as an image-gen fallback — Grok's role in
     this agent is image-to-VIDEO (see grok_video.py / A17), not image gen.
     """
-    global _gen_api_plan_blocked
-
     primary = _resolve_pipeline_choice()
     chain = _gen_image_chain(primary)
     if verbose and primary != "playwright":
         print(f"[gen] pipeline override: {primary} (chain: {chain})")
 
     for engine in chain:
-        # Skip the official API once we've seen a plan-level 429 — it'll
-        # waste 30+s/frame retrying for the rest of the session.
-        if engine == "api" and _gen_api_plan_blocked:
-            continue
         mod_name, fn_name = _GEN_ENGINES[engine]
         try:
             mod = __import__(mod_name)
@@ -132,16 +128,9 @@ def _gen_image(prompt: str, target: str, verbose: bool = True) -> Optional[str]:
                 return path
             if verbose:
                 print(f"[gen] {mod_name} returned no image")
-            # If the API returned None, assume plan-quota and stop using it.
-            if engine == "api":
-                _gen_api_plan_blocked = True
-                if verbose:
-                    print("[gen] gemini_api plan-blocked — skipping it from now on")
         except Exception as e:
             if verbose:
                 print(f"[gen] {mod_name} error: {e}")
-            if engine == "api":
-                _gen_api_plan_blocked = True
 
     if verbose:
         print("[gen] giving up on this frame — pipeline will continue")
@@ -6185,7 +6174,7 @@ class LotusPhase1:
         # decides whether to retry, upload, or skip from the dashboard.
 
     def _pipeline_frame_retry(self, frame_id: str) -> None:
-        """Re-render a single failed frame via gemini_bot.create_image_and_download.
+        """Re-render a single failed frame via _gen_image (honours image.pipeline).
         Runs on a background thread. Updates the frame status live so the
         dashboard reflects generating → pending_review (or back to failed).
         """
@@ -6210,10 +6199,9 @@ class LotusPhase1:
         print(f"[pipeline] ↻ retry {frame_id} (attempt {fr['retry_count']}) → "
               f"{target}  ({len(prompt)} chars)")
 
-        import gemini_bot
         saved = None
         try:
-            saved = gemini_bot.create_image_and_download(prompt, target, verbose=True)
+            saved = _gen_image(prompt, target, verbose=True)
         except Exception as e:
             print(f"[pipeline] retry {frame_id} EXCEPTION: {e}")
 

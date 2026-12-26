@@ -127,7 +127,7 @@ Agent-mesh path (Phase D — agents.py + lotus-child.py + lotus_mdns.py):
 
 - **Every image save passes a full-res gate.** `lotus_imgutil.MIN_FULLRES_LONG_EDGE = 1600`, checked in `gemini_bot` (`_accept_fullres`), `flow_video`, and `flow_bot`. A download below it is `unlink()`ed so the cascade tries the next strategy. That means an empty `~/.lotus_auth/download_staging/` after a failed run is the gate working, not a lost file. Never "fix" a download failure by lowering the gate. Gemini's UI stopped sending the resolution field on the `c8o8Fe` download RPC (2026-09), so `gemini_bot._ensure_fullres_download_route` rewrites the request (`LOTUS_GEMINI_DOWNLOAD_RES`: `1` = 2K default, `2` = 4K). **`gemini_bot_human.py` does not have this fix.**
 
-- **`image.gemini_model` / `image.thinking_level` default to `None` on purpose.** `None` means `gemini_bot` doesn't touch Gemini's mode picker at all. Forcing a reasoning model makes Gemini reply with prose about the prompt instead of an image. If a run returns text instead of frames, check these two config keys first.
+- **`image.gemini_model` / `image.thinking_level` default to `None` on purpose.** `None` means `gemini_bot` doesn't touch Gemini's mode picker at all. Forcing a reasoning model makes Gemini reply with prose about the prompt instead of an image. If a run returns text instead of frames, check these two config keys first. **Since 2026-12-24 the user has them set to `Carbon` / `High` on purpose** (Gemini's picker is now Auto / 4 Hydrogen / Neon / Carbon plus a Low/Medium/High "Thinking level" submenu); don't reset them to null unless renders start returning text.
 
 - **`lotus_config.google_authuser()` pins which signed-in Google account the bots drive.** Resolution: `LOTUS_GOOGLE_AUTHUSER` → `google.authuser` → fallback `1`. The Ultra plan (Veo credits) lives on one account, and its `u/N` index differs per Chrome profile, so `google.authuser` and `google.chrome_profile` must change together. Flow's own ULTRA badge is not a reliable indicator.
 - **Voice auth verifies the *same* audio that contained the wake word** (`agent.py::run_voice_loop`). The raw `AudioData` from the wake-word utterance is passed to `VoiceAuth.verify`. Refactoring to re-listen after the wake word would let an attacker play a "Lotus" recording of the user and then speak commands themselves — keep the single-audio verification.
@@ -225,7 +225,7 @@ Newer than most of this doc, so read the code alongside it. Every video render *
 - `agent_phase1.py`: `MODEL = "gemma4:e4b"`, `WAKE_WORD = "lotus"`, `TTS_VOICE = "en-IN-PrabhatNeural"`.
 - `agent.py`: `self.wake_word = "lotus"`, model `claude-sonnet-4-20250514`.
 - `voice.py`: TTS voice options in `VoiceEngine.__init__` docstring.
-- `gemini_api.py`: `LOTUS_GEMINI_IMAGE_MODEL` env var overrides default `gemini-3.1-flash-image-preview` (NB2).
+- `gemini_api.py`: `LOTUS_GEMINI_IMAGE_MODEL` env var overrides default `gemini-nano-banana-3` (2K, ~$0.05/image; Ultra's monthly GCP credits apply first but the prepaid balance must stay above 0). Since 2026-12-24 the browser engines never fall through to the paid API; `api` falls back to `playwright`. Guarded by `tests/test_image_engine_choice.py`.
 - `lotus_config.py`: `SINGLE_ITEM_SLOTS`, `MULTI_FRAME_SECTIONS`, `parent_format`.
 - `lotus_recorder.py`: `ROTATE_SECONDS` for WAV rotation.
 

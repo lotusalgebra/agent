@@ -175,8 +175,13 @@ def _scratch_voice(proj: Path):
     # edge-tts fails intermittently (NoAudioReceived): retry inside the command tts_say runs per take
     cmd = (f"for i in 1 2 3 4; do '{EDGE_TTS}' --voice {voice} -f '{{txt}}' --write-media '{{out}}' && exit 0; "
            "sleep 3; done; exit 1")
-    _skill(proj, "tts_say.py", "--cmd", cmd)
-    hashes = sorted(_sha(p) for p in (proj / "audio" / "takes").glob("*.wav"))
+    missing = [t["take"] for t in voice_status(proj) if t["state"] == "missing"]
+    if not missing:                             # every take already uploaded: no scratch voice at all
+        _save(proj, voice="own", scratch_hashes=[])
+        return
+    _skill(proj, "tts_say.py", "--cmd", cmd, "--only", ",".join(missing))   # never overwrite an uploaded take
+    tdir = proj / "audio" / "takes"
+    hashes = sorted(_sha(tdir / f"{t}.wav") for t in missing)
     _save(proj, voice="scratch", scratch_hashes=hashes)
 
 
@@ -263,7 +268,7 @@ def _build(proj: Path):
     if (proj / "map.json").is_file():
         _skill(proj, "make_map.py")
     _skill(proj, "prep_assets.py")
-    _log(proj, "scratch voice (edge-tts) — for timing only, never delivered")
+    _log(proj, "voice: your uploaded takes; scratch edge-tts only for missing ones (timing only, never delivered)")
     _scratch_voice(proj)
     _narration(proj)
     _lint(proj)                                 # beats.md re-timed against the real narration
@@ -297,8 +302,46 @@ def voice_status(proj: Path) -> list:
             subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(alt), "-ar", "48000", "-ac", "1", str(wav)],
                            check=True, stdin=subprocess.DEVNULL, timeout=300)
         state = "missing" if not wav.is_file() else "scratch" if _sha(wav) in scratch else "own"
-        rows.append({"take": name, "lines": len(take["lines"]), "state": state})
+        rows.append({"take": name, "lines": len(take["lines"]), "state": state,
+                     "spoken": [l.get("spoken", "") for l in take["lines"]]})
     return rows
+
+
+AUDIO_EXT = (".wav", ".m4a", ".mp3", ".aiff", ".aif", ".caf", ".webm", ".ogg")
+MAX_TAKE_BYTES = 300 * 1024 * 1024
+
+
+def upload_take(slug: str, take: str, filename: str, data: bytes) -> dict:
+    """Save the user's own recording of one take as audio/takes/<take>.wav (48 kHz mono)."""
+    proj = folder(slug)
+    if proj.name in _running:
+        raise ValueError("this film is working right now; upload when it stops")
+    if load(proj).get("gate") not in ("beats", "look", "voice"):
+        raise ValueError("upload takes at the beats, look or voice step")
+    names = [t["take"] for t in json.loads((proj / "script.json").read_text())["takes"]]
+    if take not in names:
+        raise ValueError(f"unknown take {take!r}")
+    ext = Path(filename or "").suffix.lower()
+    if ext not in AUDIO_EXT:
+        raise ValueError(f"audio files only ({', '.join(AUDIO_EXT)})")
+    if not data or len(data) > MAX_TAKE_BYTES:
+        raise ValueError("empty or too large (300 MB max)")
+    tdir = proj / "audio" / "takes"
+    tdir.mkdir(parents=True, exist_ok=True)
+    raw, tmp = tdir / f".{take}.upload{ext}", tdir / f".{take}.new.wav"
+    raw.write_bytes(data)
+    try:
+        r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", str(raw), "-ar", "48000", "-ac", "1", str(tmp)],
+                           capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=300)
+        if r.returncode != 0:
+            raise ValueError(f"could not read that audio: {r.stderr.strip()[-300:]}")
+        tmp.replace(tdir / f"{take}.wav")
+        for x in AUDIO_EXT[1:]:                 # a stale same-named .m4a/.mp3 must not win later
+            (tdir / f"{take}{x}").unlink(missing_ok=True)
+    finally:
+        raw.unlink(missing_ok=True); tmp.unlink(missing_ok=True)
+    _log(proj, f"uploaded your take {take} ({filename})")
+    return summary(proj)
 
 
 def _finish(proj: Path):
@@ -427,8 +470,11 @@ def summary(proj: Path) -> dict:
     st["running"] = proj.name in _running
     if (proj / "beats.md").is_file():
         st["beats_md"] = (proj / "beats.md").read_text()[:20000]
-    if st.get("gate") == "voice":
-        st["takes"] = voice_status(proj)
+    if st.get("gate") in ("beats", "look", "voice") and (proj / "script.json").is_file():
+        try:
+            st["takes"] = voice_status(proj)
+        except (ValueError, KeyError, subprocess.SubprocessError):
+            st["takes"] = []
     return st
 
 
@@ -455,6 +501,7 @@ def handle_http(handler, method: str) -> bool:
     POST /api/film/<slug>/approve            pass the current gate
     POST /api/film/<slug>/revise {"notes"}   redo the current gate with notes
     POST /api/film/<slug>/retry              re-run the step that failed
+    POST /api/film/<slug>/take/<take>        raw audio body (X-Filename): the user's own take
     """
     path, _, query = handler.path.partition("?")
     if not path.startswith("/api/film/"):
@@ -482,6 +529,14 @@ def handle_http(handler, method: str) -> bool:
         if method != "POST":
             return _pub._reply(handler, 404, {"error": "not found"})
         n = int(handler.headers.get("Content-Length") or 0)
+        m = re.fullmatch(r"/api/film/([A-Za-z0-9]+)/take/([A-Za-z0-9_-]+)", path)
+        if m:                                   # raw audio body; X-Filename carries the original name
+            if n > MAX_TAKE_BYTES:
+                return _pub._reply(handler, 413, {"error": "too large (300 MB max)"})
+            from urllib.parse import unquote
+            return _pub._reply(handler, 200, {"film": upload_take(m.group(1), m.group(2),
+                                                                  unquote(handler.headers.get("X-Filename", "")),
+                                                                  handler.rfile.read(n))})
         body = json.loads(handler.rfile.read(n) or b"{}") if n else {}
         if path == "/api/film/new":
             return _pub._reply(handler, 202, {"film": create(body.get("topic", ""), body.get("title", ""),

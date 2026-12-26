@@ -795,7 +795,18 @@ class DashboardServer:
                             })
                         except Exception:
                             pass
-                        body = json.dumps({"ok": True, "pipeline": choice}).encode()
+                        warning = None
+                        if choice == "api":
+                            import gemini_api
+                            keys = gemini_api._resolve_api_keys()
+                            res = gemini_api.test_key(keys[0]) if keys else {
+                                "ok": False, "error": "No Gemini API key saved"}
+                            if gemini_api.images_left() == 0:
+                                warning = "The API image limit is used up."
+                            elif not res.get("ok"):
+                                warning = res.get("error")
+                        body = json.dumps({"ok": True, "pipeline": choice,
+                                           "warning": warning}).encode()
                         self.send_response(200)
                         self.send_header("Content-Type", "application/json")
                         self.send_header("Content-Length", str(len(body)))

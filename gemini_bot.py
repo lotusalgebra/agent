@@ -451,6 +451,7 @@ async def _wait_for_image_element(page, timeout_s: float = 240.0, verbose: bool 
     last_count = -1
     last_streaming = False
     img_seen_at: Optional[float] = None   # when a full-size image first appeared
+    redos = 0
     while time.time() < hard_deadline and time.time() < idle_deadline:
         try:
             # Returns {count, biggest_w, biggest_h, has_data, has_blob, has_http}
@@ -504,6 +505,18 @@ async def _wait_for_image_element(page, timeout_s: float = 240.0, verbose: bool 
             # Reset the idle deadline while Gemini is still working.
             if streaming:
                 idle_deadline = time.time() + timeout_s
+            elif area < 150 * 150 and redos < 2 and await page.evaluate("""
+                () => [...document.querySelectorAll('model-response')].pop()
+                        ?.innerText.includes('encountering an error') || false
+            """):
+                # Gemini gave up ("I seem to be encountering an error"); waiting
+                # out the idle budget never helps, Redo usually does.
+                print(f"[bot] Gemini returned an error - Redo {redos + 1}/2")
+                if await _click_regenerate(page, verbose):
+                    redos += 1   # the button can appear after the text does
+                    idle_deadline = time.time() + timeout_s
+                await page.wait_for_timeout(5000)  # let the old reply clear
+                continue
             # The image is DONE the moment it's in the DOM at full size —
             # everything Gemini streams after that is prose commentary we
             # throw away. Waiting for natural idle meant paying for that
@@ -625,7 +638,7 @@ _FINALISE_WAIT_S = 40.0
 _DL_EVENT_WORKS: Optional[bool] = None
 
 
-async def _cdp_click(page, locator) -> None:
+async def _cdp_click(page, locator, wait_for_file: bool = True) -> None:
     """Click `locator` with RAW CDP input events instead of Playwright's
     `.click()`, after re-granting download behavior on the same session.
 
@@ -645,6 +658,9 @@ async def _cdp_click(page, locator) -> None:
     Dispatching the click over a plain CDP session sidesteps that path, so
     Chrome handles the download natively and writes it to `downloadPath`,
     where `_recover_from_staging` finds it.
+
+    Pass `wait_for_file=False` for clicks that don't start a download (opening
+    a menu); otherwise this sits in the 45 s hold with the menu open.
 
     NOTE: CLAUDE.md warns "don't replace expect_download with raw CDP clicks —
     Chrome silently drops the file when there's no active CDP download
@@ -722,12 +738,21 @@ async def _cdp_click(page, locator) -> None:
                 await asyncio.sleep(0.15)
         except Exception:
             pass
+        # Snapshot BEFORE the press: a fast file would otherwise count as old
+        # and cost the full hold below.
+        try:
+            _seen_before = {f.name for f in _STAGING_DIR.iterdir()} \
+                           if _STAGING_DIR.exists() else set()
+        except Exception:
+            _seen_before = set()
         await send("Input.dispatchMouseEvent",
                    {"type": "mousePressed", "x": x, "y": y,
                     "button": "left", "clickCount": 1, "buttons": 1})
         await send("Input.dispatchMouseEvent",
                    {"type": "mouseReleased", "x": x, "y": y,
                     "button": "left", "clickCount": 1, "buttons": 0})
+        if not wait_for_file:
+            return
 
         # HOLD THE SESSION OPEN UNTIL THE FILE LANDS.
         #
@@ -747,11 +772,6 @@ async def _cdp_click(page, locator) -> None:
         # Wait here, inside the session, until a new file appears (or the
         # deadline passes). Cheap when the download is quick, decisive when
         # it is not.
-        try:
-            _seen_before = {f.name for f in _STAGING_DIR.iterdir()} \
-                           if _STAGING_DIR.exists() else set()
-        except Exception:
-            _seen_before = set()
         _hold_deadline = time.time() + _DOWNLOAD_HOLD_S
         while time.time() < _hold_deadline:
             await asyncio.sleep(0.5)
@@ -1197,6 +1217,38 @@ async def _download_image(page, img_loc, save_to: str, verbose: bool = True) -> 
         except Exception as e:
             if verbose:
                 print(f"[bot] scoped-locator download failed: {e} — trying legacy path")
+
+        # MENU tier (Gemini UI 2026-12-21): the image toolbar shows only
+        # "Edit image" + "More options"; Download is a mat-menu item inside
+        # that overlay menu. Same raw-CDP click + staging + full-res route.
+        if not _already_clicked:
+            try:
+                gi = img_loc.locator("xpath=ancestor-or-self::generated-image[1]")
+                more = gi.locator('button[aria-label="More options"]').first
+                if await more.count():
+                    item = page.locator('.cdk-overlay-container [mat-menu-item]',
+                                        has_text="Download").first
+                    # The click sometimes misses while the page settles.
+                    for attempt in range(3):
+                        await _cdp_click(page, more, wait_for_file=False)
+                        try:
+                            await item.wait_for(state="visible", timeout=4000)
+                            break
+                        except Exception:
+                            if attempt == 2:
+                                raise
+                    _click_ts = time.time()
+                    _already_clicked = True
+                    got = await _click_and_capture(
+                        page, lambda: _cdp_click(page, item),
+                        save_path, verbose, "More options → Download")
+                    if got and _accept_fullres(save_path, "downloaded via More options menu", verbose):
+                        return str(save_path)
+            except Exception as e:
+                if verbose:
+                    print(f"[bot] More-options menu download failed: {e}")
+                try: await page.keyboard.press("Escape")
+                except Exception: pass
 
         # Resolve the Download button that is inside the same bubble as
         # this exact img element. We use a JS path that walks up the DOM
@@ -1722,16 +1774,16 @@ async def _enable_thinking_mode(page, verbose: bool = False,
                                 model: str = "3.1 Pro") -> bool:
     """Set Gemini's model + thinking level via the composer's mode picker.
 
-    `model` is the menu label to select. Live menu as of 2026-08-19:
-    "3.5 Flash-Lite", "3.7 Flash", "3.1 Pro" (prefix-matched, so the
-    trailing blurb like "Advanced reasoning" need not be included).
+    `model` is any part of the menu label. Live menu as of 2026-12-24:
+    "Auto", "4 Hydrogen", "Neon", "Carbon", plus a "Thinking level" submenu
+    with "Low" / "Medium" / "High".
     Pass a falsy `thinking_level` to set the model only and leave the
     thinking level untouched. Callers that want to leave the picker alone
     entirely should simply not call this — see `_current_mode_label`.
 
-    `thinking_level` is "Extended" or "Standard" — matched case-insensitively
-    against the submenu items ("Standard Best for most questions" /
-    "Extended Complex problem solving"). Call sites can downgrade to
+    `thinking_level` is matched case-insensitively against the start of the
+    submenu items ("High Extra thorough"). Older menus used "Standard" /
+    "Extended". Call sites can downgrade to
     Standard for long prompts where Extended tends to hang (observed:
     prompts ≥ ~1800 chars on Extended frequently produce no response).
 
@@ -1752,6 +1804,10 @@ async def _enable_thinking_mode(page, verbose: bool = False,
     # Empty/None means "leave the thinking level alone" — don't coerce it
     # back to a default, or model-only callers silently get Extended.
     wanted_level = (thinking_level or "").strip()
+    # Already right (e.g. "Carbon High") - leave the menu closed.
+    if (await _current_mode_label(page)).lower() == f"{model} {wanted_level}".strip().lower():
+        if verbose: print(f"[bot] thinking-mode: already {model} {wanted_level}".rstrip())
+        return True
     try:
         await _dismiss_modals(page, verbose=False)
     except Exception: pass
@@ -1851,7 +1907,9 @@ async def _enable_thinking_mode(page, verbose: bool = False,
     # the "Thinking level …" submenu trigger no longer exists. The flat-menu
     # branch above handles the current UI; this submenu walk is kept only as a
     # fallback for older builds.
-    if not await _open_mode_picker():
+    # An already-selected model isn't clicked, so the menu is still open and
+    # another click on the picker would close it.
+    if not model_pick.get("alreadyOn") and not await _open_mode_picker():
         if verbose: print("[bot] thinking-mode: couldn't reopen picker for thinking level")
         return False
     await page.wait_for_timeout(600)
@@ -2235,6 +2293,13 @@ async def _click_regenerate(page, verbose: bool = False) -> bool:
         if clicked:
             if verbose: print("[bot] clicked Regenerate on last response")
             await page.wait_for_timeout(500)
+            # Since 2026-12 "Redo" opens a menu (Personalise / Try again).
+            await page.evaluate("""
+                () => [...document.querySelectorAll('[role="menuitem"]')]
+                    .find(e => e.getBoundingClientRect().width > 0 &&
+                               (e.textContent || '').trim().toLowerCase() === 'try again')
+                    ?.click()
+            """)
             return True
         # Second pass — if an overflow menu was opened by the first try,
         # the Regenerate item may now be visible as a menuitem.

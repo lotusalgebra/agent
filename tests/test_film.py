@@ -49,7 +49,8 @@ def fake_run(proj, script, *args, py=True):
         return "beats.md: 2 beats, 0 warning(s)"
     if script == "tts_say.py":
         t = proj / "audio" / "takes"; t.mkdir(parents=True, exist_ok=True)
-        for k in ("T01_open", "T02_end"):
+        only = args[args.index("--only") + 1].split(",") if "--only" in args else ["T01_open", "T02_end"]
+        for k in only:
             (t / f"{k}.wav").write_bytes(b"scratch-" + k.encode())
     if script == "build_narration.py":
         (proj / "audio" / "timing.json").write_text(json.dumps({"total_duration": 6, "segments": [{"start": 1, "end": 2}, {"start": 3, "end": 4}]}))
@@ -96,11 +97,29 @@ lf.revise("S400Test", "shorter hook")
 st = wait(proj, lambda s: s.get("gate") == "beats")
 check("revise passes notes to claude", "shorter hook" in claude_prompts[-1] and st.get("gate") == "beats")
 
+# 2b. upload your own take at the beats gate (real audio through ffmpeg)
+import io, wave  # noqa: E402
+buf = io.BytesIO()
+with wave.open(buf, "wb") as w:
+    w.setnchannels(1); w.setsampwidth(2); w.setframerate(44100); w.writeframes(b"\x01\x00" * 4410)
+my_take = buf.getvalue()
+st = lf.upload_take("S400Test", "T01_open", "my take.wav", my_take)
+check("upload at beats → own", [t["state"] for t in st["takes"]] == ["own", "missing"])
+check("takes carry the lines to read", st["takes"][0]["spoken"] == ["क"])
+for bad_take, name, data in (("T09_nope", "a.wav", my_take), ("T01_open", "a.exe", my_take),
+                             ("T01_open", "a.wav", b""), ("T01_open", "a.wav", b"not audio")):
+    try:
+        lf.upload_take("S400Test", bad_take, name, data); check(f"upload refused: {bad_take} {name} {len(data)}", False)
+    except ValueError:
+        check(f"upload refused: {bad_take} {name} {len(data)}", True)
+uploaded = lf._sha(proj / "audio" / "takes" / "T01_open.wav")
+
 # 3. approve beats → build → look gate
 lf.approve("S400Test")
 st = wait(proj, lambda s: s.get("gate") == "look" or s.get("error"))
 check("reaches look gate", st.get("gate") == "look" and not st.get("error"))
-check("scratch voice recorded + hashed", st.get("voice") == "scratch" and len(lf.load(proj)["scratch_hashes"]) == 2)
+check("scratch only for the missing take", st.get("voice") == "scratch" and len(lf.load(proj)["scratch_hashes"]) == 1)
+check("uploaded take not overwritten", lf._sha(proj / "audio" / "takes" / "T01_open.wav") == uploaded)
 check("look sheet + draft made", (proj / st["look_sheet"]).is_file() and (proj / st["draft"]).is_file())
 check("build order", calls.index("tts_say.py") < calls.index("split_takes.py") < calls.index("build_narration.py"))
 check("no map → make_map skipped", "make_map.py" not in calls)
@@ -109,7 +128,7 @@ check("no map → make_map skipped", "make_map.py" not in calls)
 lf.approve("S400Test")
 st = lf.summary(proj)
 check("voice gate + recording script", st["gate"] == "voice" and (proj / "RECORDING_SCRIPT.md").is_file())
-check("takes read as scratch", all(t["state"] == "scratch" for t in st["takes"]))
+check("takes read own + scratch", [t["state"] for t in st["takes"]] == ["own", "scratch"])
 try:
     lf.approve("S400Test"); check("scratch voice refused", False)
 except ValueError:
@@ -118,6 +137,10 @@ except ValueError:
 # 5. user records one take; the other still scratch → refused; then both → final
 (proj / "audio" / "takes" / "T01_open.wav").write_bytes(b"my-voice-1")
 check("one own, one scratch", [t["state"] for t in lf.voice_status(proj)] == ["own", "scratch"])
+try:
+    lf.approve("S400Test"); check("partial voice refused (early)", False)
+except ValueError:
+    check("partial voice refused (early)", True)
 try:
     lf.approve("S400Test"); check("partial voice refused", False)
 except ValueError:

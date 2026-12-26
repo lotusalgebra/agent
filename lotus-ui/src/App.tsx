@@ -1060,6 +1060,44 @@ function PipelineFolderTree({ pipeline, onAction }: {
 
 type FrameFilter = 'all' | 'pending' | 'approved' | 'denied';
 
+/** Browser (free) vs paid API for carousel images. Applies from the next frame. */
+function ImageEngineChoice({ current }: { current?: LotusConfig['pipeline'] }) {
+  const [busy, setBusy] = useState(false);
+  const [note, setNote] = useState('');
+  const pick = async (pipeline: 'playwright' | 'api') => {
+    setBusy(true); setNote('');
+    try {
+      const j = await (await fetch('/api/config/pipeline', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pipeline }),
+      })).json();
+      if (j.error) setNote(j.error);
+      else if (j.warning) setNote(`API not ready, images will use the browser. ${j.warning}`);
+    } catch (e) { setNote(e instanceof Error ? e.message : String(e)); }
+    finally { setBusy(false); }
+  };
+  const options = [['playwright', 'Browser (free)'], ['api', 'API (~$0.05 / image)']] as const;
+  return (
+    <div role="group" aria-label="Create images with"
+      style={{ padding: 10, borderRadius: 8, background: '#0a0f1c', border: '1px solid rgba(167,139,250,0.3)' }}>
+      <div className="text-[11px] mb-2">Create images with</div>
+      <div className="flex gap-2">
+        {options.map(([id, label]) => (
+          <button key={id} disabled={busy} aria-pressed={(current || 'playwright') === id}
+            onClick={() => pick(id)}
+            className="flex-1 rounded px-2 py-2 text-[12px] font-semibold"
+            style={(current || 'playwright') === id
+              ? { background: '#a78bfa', color: '#0b1020' }
+              : { background: 'rgba(255,255,255,0.06)', color: '#e6ebf5' }}>{label}</button>
+        ))}
+      </div>
+      <div role="status" className="text-[11px]" style={{ color: '#fbbf24', marginTop: note || busy ? 8 : 0 }}>
+        {busy ? 'Checking…' : note}
+      </div>
+    </div>
+  );
+}
+
 function StageDetail({ pipeline, selected, config, onAction, onClose, alerts, onDismissAlert }: {
   pipeline: PipelineState | null;
   selected: StageKey | null;
@@ -1233,6 +1271,10 @@ function StageDetail({ pipeline, selected, config, onAction, onClose, alerts, on
       </div>
       <div className="overflow-auto flex-1 p-4 space-y-4 text-[13px] text-text-dim leading-relaxed">
         <p>{meta.desc}</p>
+
+        {(pipeline.pipeline_type || 'image') === 'image' &&
+          (selected === 'review_prompts' || selected === 'generating' || selected === 'review_frames') &&
+          <ImageEngineChoice current={config?.pipeline} />}
 
         {selected === 'ask_location' && (
           <>
@@ -5228,14 +5270,14 @@ function MainDashboard({ config, pipeline, activity, onSendCommand, onDirectActi
                       cursor: 'pointer',
                     }}
                   >
-                    <option value="playwright">Playwright — gemini_bot.py (default)</option>
+                    <option value="playwright">Browser — free, Gemini website (default)</option>
                     <option value="human">Human-input — gemini_bot_human.py (OS-level)</option>
-                    <option value="api">Official API — gemini_api.py (needs key)</option>
+                    <option value="api">API — ~$0.05 per image, needs credits</option>
                   </select>
                   <div style={{
                     fontSize: 9.5, color: '#7f8aa3', marginTop: 6, lineHeight: 1.5,
                   }}>
-                    Auto-falls-back through the chain if the chosen engine errors.
+                    Browser never spends API credits. API falls back to the browser if it fails.
                     No restart needed — change takes effect on the next image gen.
                   </div>
                 </div>
@@ -6653,7 +6695,7 @@ function ClaudeOverlay({ claude, onClose, onRetry, onApprove, onSpeak }: {
    takes → final render (approve) → Publish queue. The scratch TTS voice is only
    for timing; a film cannot reach Publish until every take is the user's voice.
    ══════════════════════════════════════════════════════════════════════ */
-interface FilmTake { take: string; lines: number; state: 'missing' | 'scratch' | 'own' }
+interface FilmTake { take: string; lines: number; state: 'missing' | 'scratch' | 'own'; spoken: string[] }
 interface Film {
   slug: string; title: string; topic: string; stage: string; gate: string | null; running: boolean;
   error: string | null; log: string[]; lint?: string[]; beats_md?: string; look_sheet?: string; draft?: string;
@@ -6691,6 +6733,18 @@ function FilmsView() {
       if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
       return true;
     } catch (e) { setErr(`${key}: ${e instanceof Error ? e.message : String(e)}`); return false; }
+    finally { setBusy(b => ({ ...b, [key]: false })); load(); }
+  };
+  const upload = async (f: Film, take: string, fl: File | undefined) => {
+    if (!fl) return;
+    const key = `${f.slug}:${take}`;
+    setErr(''); setBusy(b => ({ ...b, [key]: true }));
+    try {
+      const r = await fetch(`/api/film/${f.slug}/take/${take}`, { method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/octet-stream', 'X-Filename': encodeURIComponent(fl.name) }, body: fl });
+      const j = await r.json();
+      if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    } catch (e) { setErr(`${take}: ${e instanceof Error ? e.message : String(e)}`); }
     finally { setBusy(b => ({ ...b, [key]: false })); load(); }
   };
   const file = (f: Film, rel: string) =>
@@ -6759,15 +6813,28 @@ function FilmsView() {
                 {(f.gate === 'final' ? f.final : f.draft) && (
                   <video src={file(f, (f.gate === 'final' ? f.final : f.draft) as string)} controls preload="metadata" className="rounded-lg max-h-[520px]" />)}
               </div>)}
-            {!f.running && f.gate === 'voice' && (
-              <div className="text-[12px] text-slate-300 mb-2">
-                Read <code>{f.recording_script}</code> in the film folder and save each take as <code>audio/takes/&lt;take&gt;.wav</code> (or .m4a / .mp3).
-                <table className="mt-2">
-                  <tbody>{(f.takes || []).map(t => (
-                    <tr key={t.take}><td className="pr-4 font-mono">{t.take}</td><td className="pr-4 text-slate-500">{t.lines} lines</td>
-                      <td style={{ color: t.state === 'own' ? '#86efac' : t.state === 'scratch' ? '#fbbf24' : '#fca5a5' }}>
-                        {t.state === 'own' ? 'your voice ✓' : t.state === 'scratch' ? 'still scratch' : 'missing'}</td></tr>))}</tbody>
-                </table>
+            {!f.running && f.gate && f.gate !== 'final' && (f.takes || []).length > 0 && (
+              <div className="rounded-lg p-3 mb-2 text-[12px] text-slate-300" style={inputStyle}>
+                <div className="mb-2">
+                  <b className="text-slate-100">Your voice</b> — record each take in one go (short pause between lines) and upload it here
+                  {f.gate === 'beats' ? '. Takes you upload now are used for the build; any missing take gets a scratch voice only for timing.' : '. The final film is built only from your uploads.'}
+                </div>
+                {(f.takes || []).map(t => (
+                  <div key={t.take} className="flex gap-3 items-start py-2" style={{ borderTop: '1px solid rgba(255,255,255,0.06)' }}>
+                    <div className="w-[150px] shrink-0">
+                      <div className="font-mono text-slate-100">{t.take}</div>
+                      <div style={{ color: t.state === 'own' ? '#86efac' : t.state === 'scratch' ? '#fbbf24' : '#fca5a5' }}>
+                        {t.state === 'own' ? 'your voice ✓' : t.state === 'scratch' ? 'scratch voice' : 'not recorded'}</div>
+                      <label className="inline-block mt-1 px-2 py-1 rounded cursor-pointer text-[11px] font-semibold"
+                        style={btn(busy[`${f.slug}:${t.take}`] ? '#334155' : '#f97316', busy[`${f.slug}:${t.take}`] ? '#94a3b8' : '#0b1020')}>
+                        {busy[`${f.slug}:${t.take}`] ? 'Uploading…' : t.state === 'own' ? 'Replace' : 'Upload'}
+                        <input type="file" accept="audio/*,.wav,.m4a,.mp3,.aiff,.caf" className="hidden"
+                          disabled={busy[`${f.slug}:${t.take}`]}
+                          onChange={e => { upload(f, t.take, e.target.files?.[0]); e.target.value = ''; }} />
+                      </label>
+                    </div>
+                    <ol className="list-decimal pl-5 text-slate-400 space-y-0.5">{(t.spoken || []).map((l, i) => <li key={i}>{l}</li>)}</ol>
+                  </div>))}
               </div>)}
 
             {!f.running && !f.error && f.gate && (
